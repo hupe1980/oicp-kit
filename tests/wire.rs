@@ -281,3 +281,18 @@ fn an_empty_extensions_map_is_not_serialised() {
     let json = serde_json::to_string(&record).unwrap();
     assert_eq!(json, r#"{"EvseID":"DE*ABC*E1","EvseStatus":"Available"}"#);
 }
+
+#[test]
+fn an_evse_id_whose_outlet_is_only_separators_is_decoded_and_reported() {
+    // `DEAB7E*` matches the specification's regular expression, but a `*` carries no meaning, so
+    // it names no outlet. The record still decodes; validation points at the field.
+    let mut value = serde_json::to_value(samples::evse_data_record("DE*ABC*E1")).unwrap();
+    value["EvseID"] = serde_json::json!("DEAB7E*");
+    let record: EvseDataRecord = serde_json::from_value(value).expect("decoding is permissive");
+    assert_eq!(record.evse_id.as_str(), "DEAB7E*");
+
+    let violations = record.validate().unwrap_err();
+    let at_evse_id: Vec<_> = violations.iter().filter(|v| v.pointer == "/EvseID").collect();
+    assert_eq!(at_evse_id.len(), 1, "{violations:?}");
+    assert!(at_evse_id[0].message.contains("no letter or digit"), "{}", at_evse_id[0].message);
+}

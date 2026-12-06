@@ -31,20 +31,20 @@ runtime and no HTTP client.
 A typical CPO:
 
 ```toml
-oicp-kit = { version = "0.1", features = ["client", "server", "sync", "eichrecht"] }
+oicp-kit = { version = "0.2", features = ["client", "server", "sync", "eichrecht"] }
 ```
 
 A typical EMP:
 
 ```toml
-oicp-kit = { version = "0.1", features = ["client", "server", "sync"] }
+oicp-kit = { version = "0.2", features = ["client", "server", "sync"] }
 ```
 
 Add `testkit` as a dev-dependency either way — it is how you test without onboarding:
 
 ```toml
 [dev-dependencies]
-oicp-kit = { version = "0.1", features = ["testkit"] }
+oicp-kit = { version = "0.2", features = ["testkit"] }
 ```
 
 ## The CLI

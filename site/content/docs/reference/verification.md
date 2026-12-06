@@ -6,9 +6,9 @@ description = "What CI checks, and what each check would catch."
 
 ## Against the specification
 
-`cargo run -p xtask -- all` runs four checks. Three of them need the Hubject documents cloned into
-`specs/` (gitignored, since the specifications are CC BY-SA and not redistributed here); without
-them they **skip** rather than fail, so a contributor without the clones is not blocked.
+`cargo run -p xtask -- all` runs four checks. Three of them read Hubject's documents, which
+`cargo run -p xtask -- fetch-specs` clones at their pinned commits (they are CC BY-SA and not
+redistributed here). Without them those three **skip** rather than fail.
 
 **`no-floats`** scans all of `src/` for `f32`/`f64` in code this crate wrote. Energy and money end
 up on an invoice, and a binary float cannot represent `0.10`. One file is exempt — `types/number.rs`,

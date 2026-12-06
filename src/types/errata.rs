@@ -130,7 +130,7 @@ mod tests {
         for item in ERRATA {
             assert!(seen.insert(item.id), "duplicate erratum id {}", item.id);
             assert!(item.id.starts_with("OICP23-E"), "{} is not a well-formed id", item.id);
-            assert!(!item.resolution.is_empty());
+            assert_ne!(item.resolution, "");
         }
     }
 

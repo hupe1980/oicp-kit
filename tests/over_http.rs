@@ -152,7 +152,7 @@ async fn a_non_conformant_request_is_refused_locally_before_it_is_sent() {
     assert!(matches!(error, OicpError::Invalid(_)), "expected a local refusal: {error}");
     assert!(error.to_string().contains("removes every charging point"));
     // Nothing reached the broker.
-    assert!(server.hubject().events().is_empty());
+    assert_eq!(server.hubject().events(), [] as [oicp_kit::testkit::Event; 0]);
     server.stop().await;
 }
 

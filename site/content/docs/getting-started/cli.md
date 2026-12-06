@@ -25,10 +25,24 @@ EvseID     +49*810*000*438
   standard DIN
   country  49
   operator +49*810
-  key      +49810000438
+  key      49810000438
+
+$ oicp id 'DE-8EO-CAet5e4XY-3'
+EvcoID     DE-8EO-CAet5e4XY-3
+  standard ISO
+  provider DE-8EO
+  key      DE8EOCAET5E4XY3
+  check    3 ✗ expected T — a typo, or an id issued without one
+
+$ oicp id 'N*LTNM*E1'
+not an OICP identifier; closest is EvseID:
+  N*LTNM*E1
+   ^ unexpected separator
 ```
 
-`key` is the form to use as a database key — never on the wire.
+`key` is the form to use as a database key — never on the wire. For a contract id, `check` verifies
+the check character. An identifier that matches nothing is explained in the terms of the type it
+came closest to, with a caret under the character that broke the rule.
 
 ## `oicp validate` — is this payload conformant?
 

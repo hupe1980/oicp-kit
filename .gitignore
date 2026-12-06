@@ -25,10 +25,30 @@ target
 # somebody edits content without running `zola build`.
 /site/public
 
-# Internal-only material (not part of the published crate)
-/specs/
+# ── Internal notes, feature specifications and third-party sources ─────────────
+
+# Architecture notes (not published): decisions, risks, errata, the roadmap.
+#
+# The Hubject specification corpus — the OICP AsciiDoc specification and the CPO/EMP
+# OpenAPI sources — lives at `concepts/reference/` and is covered by this line:
+# CC BY-SA 4.0 third-party publications, not redistributed, pinned by commit in
+# `concepts/PROTOCOL.md`.
 /concepts/
+
+# This project's own feature specifications, and the Spec Kit machinery that
+# produces them: one `specs/NNN-slug/` per feature (spec, plan, research, tasks,
+# threat model), `.specify/` (constitution, templates, the ThreatSpec extension),
+# and the `/speckit-*` skills under `.claude/`. Same rule as `concepts/` — internal.
+#
+# Until 2026-12-06 `specs/` held the Hubject corpus now under `concepts/reference/`;
+# a stale copy is ignored by the same line. Matches ocpp-kit.
+/specs/
+/.specify/
+/.claude/
 .DS_Store
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
+
+# Bug reports and feature requests for sibling crates, deleted once resolved.
+/FEEDBACK_*.md

@@ -568,13 +568,13 @@ mod tests {
             "{found:?}"
         );
 
-        assert!(violations(&qr(Some("1234"), None), IdentificationProcess::Authorization).is_empty());
+        assert_eq!(violations(&qr(Some("1234"), None), IdentificationProcess::Authorization), []);
     }
 
     #[test]
     fn uploading_authentication_data_is_the_other_way_round() {
         // The same object, the other message: a hash is what belongs here, and no rule fires.
-        assert!(violations(&qr(None, Some(hashed())), IdentificationProcess::AuthenticationData).is_empty());
+        assert_eq!(violations(&qr(None, Some(hashed())), IdentificationProcess::AuthenticationData), []);
     }
 
     #[test]

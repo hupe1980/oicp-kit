@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn a_conformant_cdr_without_context_passes() {
-        assert!(CdrCheck::new().run(&cdr()).is_empty());
+        assert_eq!(CdrCheck::new().run(&cdr()), []);
         assert!(CdrCheck::new().is_submittable(&cdr()));
     }
 
@@ -382,7 +382,7 @@ mod tests {
 
         // The same CDR against a Local EVSE is fine — the rule is contextual.
         let local = samples::evse_data_record("DE*ABC*E1");
-        assert!(CdrCheck::new().against_evse(&local).run(&cdr()).is_empty());
+        assert_eq!(CdrCheck::new().against_evse(&local).run(&cdr()), []);
     }
 
     #[test]
@@ -467,7 +467,7 @@ mod tests {
         fine.consumed_energy = Number::from(22);
         fine.meter_value_end = Some(Number::from(22));
         let findings = CdrCheck::new().against_evse(&samples::evse_data_record("DE*ABC*E1")).run(&fine);
-        assert!(findings.is_empty());
+        assert_eq!(findings, []);
     }
 
     #[test]
@@ -477,7 +477,7 @@ mod tests {
         assert!(findings.iter().any(|f| f.pointer == "/PartnerProductID" && f.severity == Severity::Error));
 
         let findings = CdrCheck::new().with_known_products(["AC 1"]).run(&cdr());
-        assert!(findings.is_empty());
+        assert_eq!(findings, []);
     }
 
     #[test]

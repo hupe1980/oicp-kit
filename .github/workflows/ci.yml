@@ -89,10 +89,7 @@ jobs:
       # and `spec-sync` skip without them — which means they would never run in CI at all. Cloning
       # them is the difference between three checks and one.
       - name: clone the Hubject specifications
-        run: |
-          git clone --quiet https://github.com/hubject/oicp specs/oicp
-          git clone --quiet https://github.com/hubject/oicp-cpo-2.3-api-doc specs/oicp-cpo-2.3-api-doc
-          git clone --quiet https://github.com/hubject/oicp-emp-2.3-api-doc specs/oicp-emp-2.3-api-doc
+        run: cargo run -p xtask -- fetch-specs
       - run: cargo run -p xtask -- all
 
   site:

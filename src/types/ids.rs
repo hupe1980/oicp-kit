@@ -45,14 +45,22 @@
 //! # Ok::<(), oicp_kit::types::IdError>(())
 //! ```
 //!
+//! # Refusals
+//!
+//! [`IdError`] names the rule and the zero-based character position that broke it; for a type
+//! with two grammars, the reason comes from the grammar the input was closer to. An id whose
+//! instance part is separators only (`DEAB7E***`) matches the specification's regular expression
+//! but names nothing, and is refused — the verdict ocpi-kit and emob give.
+//!
+//! [`EvcoId::verify_check_character`] checks a contract id's check character (ISO 15118-1 / eMI3
+//! or DIN SPEC 91286). It is a query, never a parse rule: OICP does not require a correct one.
+//!
 //! # Validation without a regex engine
 //!
-//! The specification states each grammar as a regular expression. This module implements those
-//! grammars as hand-written character checks rather than pulling in a regex engine: the crate
-//! stays dependency-light, parsing a page of 2000 EVSE records stays allocation-free per field,
-//! and each rule sits next to the sentence of the spec it comes from. The
-//! [`tests`](#) in this module check the hand-written parsers against the spec's own examples,
-//! and `tests/properties.rs` fuzzes them for round-trip exactness.
+//! Each grammar is hand-written character checks rather than a regex: no dependency, no allocation
+//! per field on a 2000-record page, and each rule next to the sentence of the spec it comes from.
+//! The tests check them against the specification's own examples and ocpi-kit's verdicts;
+//! `tests/properties.rs` fuzzes them for round-trip exactness.
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -96,18 +104,39 @@ impl fmt::Display for IdStandard {
     }
 }
 
-/// Why a string is not a valid OICP identifier.
+/// Why a string is not a valid OICP identifier, and where it went wrong.
+///
+/// ```
+/// use oicp_kit::types::EvseId;
+///
+/// let error = EvseId::new("N*LTNM*E1").unwrap_err();
+/// assert_eq!(error.position(), 1);
+/// assert_eq!(error.reason(), "unexpected separator");
+/// assert_eq!(error.to_string(), r#""N*LTNM*E1" is not a valid EvseID at position 1: unexpected separator"#);
+///
+/// // A `*` carries no meaning, so an outlet of separators names no charging spot.
+/// assert!(EvseId::new("DEAB7E***").unwrap_err().is_empty_instance());
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{value:?} is not a valid {type_name}: {reason}")]
+#[error("{value:?} is not a valid {type_name} at position {position}: {reason}")]
 pub struct IdError {
     type_name: &'static str,
     value: String,
     reason: &'static str,
+    position: usize,
+    empty_instance: bool,
 }
 
 impl IdError {
-    fn new(type_name: &'static str, value: &str, reason: &'static str) -> Self {
-        Self { type_name, value: value.to_owned(), reason }
+    /// A refusal at byte offset `at` of `value`.
+    fn new(type_name: &'static str, value: &str, reason: &'static str, at: usize) -> Self {
+        // Characters, not bytes: the position a person counts. One pass over the prefix.
+        let position = value.char_indices().take_while(|(i, _)| *i < at).count();
+        Self { type_name, value: value.to_owned(), reason, position, empty_instance: false }
+    }
+
+    fn empty(type_name: &'static str, value: &str, reason: &'static str, at: usize) -> Self {
+        Self { empty_instance: true, ..Self::new(type_name, value, reason, at) }
     }
 
     /// The identifier type that rejected the value.
@@ -121,6 +150,80 @@ impl IdError {
     pub fn value(&self) -> &str {
         &self.value
     }
+
+    /// The rule the value broke, without the value — safe to log where the identifier is
+    /// personal data (a contract id).
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        self.reason
+    }
+
+    /// The zero-based character position of the first character that broke the rule, or the
+    /// length of the value when it ended too early.
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Whether the value was refused because its instance part — the outlet of an EVSE id, the
+    /// pool of a charging pool id — has no letter or digit, only separators.
+    #[must_use]
+    pub const fn is_empty_instance(&self) -> bool {
+        self.empty_instance
+    }
+}
+
+/// A contract id whose last character is not the check character its body implies.
+///
+/// See [`EvcoId::verify_check_character`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("check character is {found:?}, expected {expected:?}")]
+pub struct CheckCharacterMismatch {
+    /// The check character the body implies, upper case.
+    pub expected: char,
+    /// The check character the id ends in, as written.
+    pub found: char,
+}
+
+/// The reason for a refusal at `at`: "unexpected separator" when a separator stands there.
+fn or_separator(b: &[u8], at: usize, reason: &'static str) -> &'static str {
+    if b.get(at).is_some_and(|c| is_separator(*c)) { "unexpected separator" } else { reason }
+}
+
+/// The offset of the first of `n` bytes from `from` that fails `ok` (the length, if `b` ends).
+fn first_bad(b: &[u8], from: usize, n: usize, ok: impl Fn(u8) -> bool) -> Option<usize> {
+    (from..from + n).find(|&k| !b.get(k).is_some_and(|c| ok(*c)))
+}
+
+/// Of two grammars' refusals, the one that matched further; on a tie, ISO for a leading letter.
+fn deeper(s: &str, iso: IdError, din: IdError) -> IdError {
+    let tie_to_iso = iso.position == din.position && s.starts_with(|c: char| c.is_ascii_alphabetic());
+    if iso.position > din.position || tie_to_iso { iso } else { din }
+}
+
+/// Checks the instance part `b[at..]`: at most `max` characters, each `ok`, at least one of them
+/// not a separator. `empty` is the reason for the last.
+#[allow(clippy::too_many_arguments)]
+fn instance(
+    type_name: &'static str,
+    s: &str,
+    at: usize,
+    max: usize,
+    ok: impl Fn(u8) -> bool,
+    reason: &'static str,
+    empty: &'static str,
+) -> Result<(), IdError> {
+    let b = s.as_bytes();
+    if let Some(bad) = (at..b.len()).find(|&k| !ok(b[k])) {
+        return Err(IdError::new(type_name, s, reason, bad));
+    }
+    if b[at..].iter().all(|c| is_separator(*c)) {
+        return Err(IdError::empty(type_name, s, empty, at));
+    }
+    if b.len() - at > max {
+        return Err(IdError::new(type_name, s, reason, at + max));
+    }
+    Ok(())
 }
 
 /// The bytes that carry an identifier's meaning: upper case, without the optional separators and
@@ -330,67 +433,52 @@ oicp_id! {
 
 impl EvseId {
     fn classify(s: &str) -> Result<IdStandard, IdError> {
-        if let Ok(()) = Self::check_iso(s) {
-            return Ok(IdStandard::Iso);
+        match (Self::check_iso(s), Self::check_din(s)) {
+            (Ok(()), _) => Ok(IdStandard::Iso),
+            (_, Ok(())) => Ok(IdStandard::Din),
+            (Err(iso), Err(din)) => Err(deeper(s, iso, din)),
         }
-        Self::check_din(s).map(|()| IdStandard::Din)
     }
 
-    /// `[A-Za-z]{2} \*? [A-Za-z0-9]{3} \*? E [A-Za-z0-9\*]{1,30}`
+    /// `[A-Za-z]{2} \*? [A-Za-z0-9]{3} \*? E [A-Za-z0-9\*]{1,30}`, with a letter or digit after
+    /// the `E`.
     fn check_iso(s: &str) -> Result<(), IdError> {
-        let b = s.as_bytes();
-        let mut i = 0;
-        let err = |reason| Err(IdError::new("EvseID", s, reason));
-        if b.len() < 2 || !b[0].is_ascii_alphabetic() || !b[1].is_ascii_alphabetic() {
-            return err("an ISO EvseID starts with a two-letter country code");
-        }
-        i += 2;
-        if b.get(i) == Some(&b'*') {
-            i += 1;
-        }
-        if b.len() < i + 3 || !b[i..i + 3].iter().all(u8::is_ascii_alphanumeric) {
-            return err("the operator part of an ISO EvseID is three alphanumeric characters");
-        }
-        i += 3;
-        if b.get(i) == Some(&b'*') {
-            i += 1;
-        }
-        if b.get(i).is_none_or(|c| !c.eq_ignore_ascii_case(&b'E')) {
-            return err("an ISO EvseID has an 'E' after the operator part");
-        }
-        i += 1;
-        let rest = &b[i..];
-        if rest.is_empty() || rest.len() > 30 {
-            return err("the instance part of an ISO EvseID is 1 to 30 characters");
-        }
-        if !rest.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'*') {
-            return err("the instance part of an ISO EvseID is alphanumeric with optional '*' separators");
-        }
-        Ok(())
+        iso_with_marker(
+            "EvseID",
+            s,
+            b'E',
+            &IsoReasons {
+                country: "an ISO EvseID starts with a two-letter country code",
+                operator: "the operator part of an ISO EvseID is three alphanumeric characters",
+                marker: "an ISO EvseID has an 'E' after the operator part",
+                instance: "the outlet id of an ISO EvseID is up to 30 letters, digits and '*'",
+                empty: "the outlet id after the 'E' has no letter or digit",
+            },
+        )
     }
 
-    /// `\+? [0-9]{1,3} \* [0-9]{3} \* [0-9\*]{1,32}`
+    /// `\+? [0-9]{1,3} \* [0-9]{3} \* [0-9\*]{1,32}`, with a digit in the instance part.
     fn check_din(s: &str) -> Result<(), IdError> {
-        let err = |reason| Err(IdError::new("EvseID", s, reason));
-        let body = s.strip_prefix('+').unwrap_or(s);
-        let mut parts = body.splitn(3, '*');
-        let (Some(country), Some(operator), Some(instance)) = (parts.next(), parts.next(), parts.next())
-        else {
-            return err("a DIN EvseID is country*operator*instance, separated by mandatory '*'");
-        };
-        if country.is_empty() || country.len() > 3 || !country.bytes().all(|c| c.is_ascii_digit()) {
-            return err("the country code of a DIN EvseID is 1 to 3 digits (ITU-T E.164)");
+        const SEPARATOR: &str = "a DIN EvseID separates country, operator and instance with '*'";
+        let i = din_operator(
+            "EvseID",
+            s,
+            "the country code of a DIN EvseID is 1 to 3 digits (ITU-T E.164)",
+            SEPARATOR,
+            "the operator part of a DIN EvseID is exactly three digits",
+        )?;
+        if s.as_bytes().get(i) != Some(&b'*') {
+            return Err(IdError::new("EvseID", s, SEPARATOR, i));
         }
-        if operator.len() != 3 || !operator.bytes().all(|c| c.is_ascii_digit()) {
-            return err("the operator part of a DIN EvseID is exactly three digits");
-        }
-        if instance.is_empty()
-            || instance.len() > 32
-            || !instance.bytes().all(|c| c.is_ascii_digit() || c == b'*')
-        {
-            return err("the instance part of a DIN EvseID is 1 to 32 digits with optional '*' separators");
-        }
-        Ok(())
+        instance(
+            "EvseID",
+            s,
+            i + 1,
+            32,
+            |c| c.is_ascii_digit() || c == b'*',
+            "the instance part of a DIN EvseID is up to 32 digits and '*'",
+            "the instance part of a DIN EvseID has no digit",
+        )
     }
 
     /// The two- or three-character country code this EVSE belongs to.
@@ -455,44 +543,40 @@ oicp_id! {
 
 impl EvcoId {
     fn classify(s: &str) -> Result<IdStandard, IdError> {
-        if Self::check_iso(s).is_ok() {
-            return Ok(IdStandard::Iso);
+        match (Self::check_iso(s), Self::check_din(s)) {
+            (Ok(()), _) => Ok(IdStandard::Iso),
+            (_, Ok(())) => Ok(IdStandard::Din),
+            // Both grammars start with letters, so the length says which was meant: an ISO
+            // contract id has 15 significant characters, a DIN one 12.
+            (Err(iso), Err(din)) => Err(if significant_bytes(s).count() >= 14 { iso } else { din }),
         }
-        Self::check_din(s).map(|()| IdStandard::Din)
     }
 
     /// `[A-Za-z]{2} \-? [A-Za-z0-9]{3} \-? C [A-Za-z0-9]{8} \-? [\d|A-Za-z]`
     fn check_iso(s: &str) -> Result<(), IdError> {
         let b = s.as_bytes();
-        let err = |reason| Err(IdError::new("EvcoID", s, reason));
-        let mut i = 0;
-        if b.len() < 2 || !b[0].is_ascii_alphabetic() || !b[1].is_ascii_alphabetic() {
-            return err("an ISO EvcoID starts with a two-letter country code");
+        let err = |at, reason| Err(IdError::new("EvcoID", s, or_separator(b, at, reason), at));
+        let dash = |i: usize| i + usize::from(b.get(i) == Some(&b'-'));
+        if let Some(at) = first_bad(b, 0, 2, |c| c.is_ascii_alphabetic()) {
+            return err(at, "an ISO EvcoID starts with a two-letter country code");
         }
-        i += 2;
-        if b.get(i) == Some(&b'-') {
-            i += 1;
+        let i = dash(2);
+        if let Some(at) = first_bad(b, i, 3, |c| c.is_ascii_alphanumeric()) {
+            return err(at, "the provider part of an ISO EvcoID is three alphanumeric characters");
         }
-        if b.len() < i + 3 || !b[i..i + 3].iter().all(u8::is_ascii_alphanumeric) {
-            return err("the provider part of an ISO EvcoID is three alphanumeric characters");
+        let i = dash(i + 3);
+        if !b.get(i).is_some_and(|c| c.eq_ignore_ascii_case(&b'C')) {
+            return err(i, "an ISO EvcoID prefixes its instance part with 'C'");
         }
-        i += 3;
-        if b.get(i) == Some(&b'-') {
-            i += 1;
+        if let Some(at) = first_bad(b, i + 1, 8, |c| c.is_ascii_alphanumeric()) {
+            return err(at, "the instance part of an ISO EvcoID is exactly eight alphanumeric characters");
         }
-        if b.get(i).is_none_or(|c| !c.eq_ignore_ascii_case(&b'C')) {
-            return err("an ISO EvcoID prefixes its instance part with 'C'");
+        let i = dash(i + 9);
+        if let Some(at) = first_bad(b, i, 1, |c| c.is_ascii_alphanumeric()) {
+            return err(at, "an ISO EvcoID ends with a single check character");
         }
-        i += 1;
-        if b.len() < i + 8 || !b[i..i + 8].iter().all(u8::is_ascii_alphanumeric) {
-            return err("the instance part of an ISO EvcoID is exactly eight alphanumeric characters");
-        }
-        i += 8;
-        if b.get(i) == Some(&b'-') {
-            i += 1;
-        }
-        if b.len() != i + 1 || !b[i].is_ascii_alphanumeric() {
-            return err("an ISO EvcoID ends with a single check character");
+        if b.len() > i + 1 {
+            return err(i + 1, "an ISO EvcoID ends after its check character");
         }
         Ok(())
     }
@@ -500,33 +584,79 @@ impl EvcoId {
     /// `[A-Za-z]{2} [\*\-]? [A-Za-z0-9]{3} [\*\-]? [A-Za-z0-9]{6} [\*\-]? [\dX]`
     fn check_din(s: &str) -> Result<(), IdError> {
         let b = s.as_bytes();
-        let err = |reason| Err(IdError::new("EvcoID", s, reason));
-        let mut i = 0;
-        if b.len() < 2 || !b[0].is_ascii_alphabetic() || !b[1].is_ascii_alphabetic() {
-            return err("a DIN EvcoID starts with a two-letter country code");
+        let err = |at, reason| Err(IdError::new("EvcoID", s, or_separator(b, at, reason), at));
+        let sep = |i: usize| i + usize::from(b.get(i).is_some_and(|c| is_separator(*c)));
+        if let Some(at) = first_bad(b, 0, 2, |c| c.is_ascii_alphabetic()) {
+            return err(at, "a DIN EvcoID starts with a two-letter country code");
         }
-        i += 2;
-        if b.get(i).is_some_and(|c| is_separator(*c)) {
-            i += 1;
+        let i = sep(2);
+        if let Some(at) = first_bad(b, i, 3, |c| c.is_ascii_alphanumeric()) {
+            return err(at, "the provider part of a DIN EvcoID is three alphanumeric characters");
         }
-        if b.len() < i + 3 || !b[i..i + 3].iter().all(u8::is_ascii_alphanumeric) {
-            return err("the provider part of a DIN EvcoID is three alphanumeric characters");
+        let i = sep(i + 3);
+        if let Some(at) = first_bad(b, i, 6, |c| c.is_ascii_alphanumeric()) {
+            return err(at, "the instance part of a DIN EvcoID is exactly six alphanumeric characters");
         }
-        i += 3;
-        if b.get(i).is_some_and(|c| is_separator(*c)) {
-            i += 1;
+        let i = sep(i + 6);
+        if let Some(at) = first_bad(b, i, 1, |c| c.is_ascii_digit() || c.eq_ignore_ascii_case(&b'X')) {
+            return err(at, "a DIN EvcoID ends with a check digit or 'X'");
         }
-        if b.len() < i + 6 || !b[i..i + 6].iter().all(u8::is_ascii_alphanumeric) {
-            return err("the instance part of a DIN EvcoID is exactly six alphanumeric characters");
-        }
-        i += 6;
-        if b.get(i).is_some_and(|c| is_separator(*c)) {
-            i += 1;
-        }
-        if b.len() != i + 1 || !(b[i].is_ascii_digit() || b[i].eq_ignore_ascii_case(&b'X')) {
-            return err("a DIN EvcoID ends with a check digit or 'X'");
+        if b.len() > i + 1 {
+            return err(i + 1, "a DIN EvcoID ends after its check digit");
         }
         Ok(())
+    }
+
+    /// The check character this contract id's body implies: ISO 15118-1 / eMI3 for the ISO form,
+    /// DIN SPEC 91286 for the DIN form, upper case. `None` for a value that does not parse.
+    ///
+    /// ```
+    /// use oicp_kit::types::EvcoId;
+    ///
+    /// let id: EvcoId = "DE-8AA-CA2B3C4D5-L".parse()?;
+    /// assert_eq!(id.check_character(), Some('L'));
+    /// # Ok::<(), oicp_kit::types::IdError>(())
+    /// ```
+    #[must_use]
+    pub fn check_character(&self) -> Option<char> {
+        if !self.is_well_formed() {
+            return None;
+        }
+        let significant: Vec<u8> = significant_bytes(&self.raw).collect();
+        let body = &significant[..significant.len() - 1];
+        match self.standard {
+            IdStandard::Din => super::check_character::din(body),
+            IdStandard::Iso | IdStandard::Either => super::check_character::iso(body),
+        }
+    }
+
+    /// Whether the last character is the check character the body implies.
+    ///
+    /// A guard against transcription errors — a character misread, two swapped — **not** proof
+    /// that the contract exists or is valid: anyone can compute it. OICP's pattern does not
+    /// require a correct check character, so a mismatch neither stops a value parsing nor makes
+    /// [`Validate`] report it; Hubject's own example `DE-8EO-CAet5e4XY-3` has a wrong one.
+    /// A value that does not parse has nothing to verify and returns `Ok`; [`Validate`] reports it.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckCharacterMismatch`] with the expected and the found character.
+    ///
+    /// ```
+    /// use oicp_kit::types::{CheckCharacterMismatch, EvcoId};
+    ///
+    /// let typo: EvcoId = "DE-8AA-CA2B3C4D5-X".parse()?;
+    /// assert_eq!(typo.verify_check_character(), Err(CheckCharacterMismatch { expected: 'L', found: 'X' }));
+    /// # Ok::<(), oicp_kit::types::IdError>(())
+    /// ```
+    pub fn verify_check_character(&self) -> Result<(), CheckCharacterMismatch> {
+        let Some(expected) = self.check_character() else { return Ok(()) };
+        let found = self.raw.chars().last().unwrap_or_default();
+        if found.eq_ignore_ascii_case(&expected) {
+            Ok(())
+        } else {
+            Err(CheckCharacterMismatch { expected, found })
+        }
     }
 
     /// The EMP that issued this contract.
@@ -562,28 +692,43 @@ oicp_id! {
 impl OperatorId {
     fn classify(s: &str) -> Result<IdStandard, IdError> {
         let b = s.as_bytes();
-        let err = |reason| Err(IdError::new("OperatorID", s, reason));
-        // ISO: two letters, optional '*', three alphanumerics.
-        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1].is_ascii_alphabetic() {
-            let rest = if b.get(2) == Some(&b'*') { &b[3..] } else { &b[2..] };
-            if rest.len() == 3 && rest.iter().all(u8::is_ascii_alphanumeric) {
-                return Ok(IdStandard::Iso);
+        let iso = || {
+            let err = |at, reason| Err(IdError::new("OperatorID", s, or_separator(b, at, reason), at));
+            if let Some(at) = first_bad(b, 0, 2, |c| c.is_ascii_alphabetic()) {
+                return err(at, "an ISO OperatorID starts with a two-letter country code");
             }
-            return err("an ISO OperatorID is a two-letter country code and three alphanumeric characters");
-        }
-        // DIN: optional '+', 1-3 digits, '*', exactly three digits.
-        let body = s.strip_prefix('+').unwrap_or(s);
-        let mut parts = body.splitn(2, '*');
-        let (Some(country), Some(operator)) = (parts.next(), parts.next()) else {
-            return err("a DIN OperatorID is country*operator with a mandatory '*'");
+            let i = 2 + usize::from(b.get(2) == Some(&b'*'));
+            if let Some(at) = first_bad(b, i, 3, |c| c.is_ascii_alphanumeric()) {
+                return err(at, "the operator part of an ISO OperatorID is three alphanumeric characters");
+            }
+            if b.len() > i + 3 {
+                return err(i + 3, "an ISO OperatorID ends after its three-character operator part");
+            }
+            Ok(())
         };
-        if country.is_empty() || country.len() > 3 || !country.bytes().all(|c| c.is_ascii_digit()) {
-            return err("the country code of a DIN OperatorID is 1 to 3 digits");
+        let din = || {
+            let i = din_operator(
+                "OperatorID",
+                s,
+                "the country code of a DIN OperatorID is 1 to 3 digits (ITU-T E.164)",
+                "a DIN OperatorID separates country and operator with '*'",
+                "the operator part of a DIN OperatorID is exactly three digits",
+            )?;
+            if b.len() > i {
+                return Err(IdError::new(
+                    "OperatorID",
+                    s,
+                    "a DIN OperatorID ends after its operator part",
+                    i,
+                ));
+            }
+            Ok(())
+        };
+        match (iso(), din()) {
+            (Ok(()), _) => Ok(IdStandard::Iso),
+            (_, Ok(())) => Ok(IdStandard::Din),
+            (Err(iso), Err(din)) => Err(deeper(s, iso, din)),
         }
-        if operator.len() != 3 || !operator.bytes().all(|c| c.is_ascii_digit()) {
-            return err("the operator part of a DIN OperatorID is exactly three digits");
-        }
-        Ok(IdStandard::Din)
     }
 
     /// The country code of this operator.
@@ -617,19 +762,20 @@ oicp_id! {
 impl ProviderId {
     fn classify(s: &str) -> Result<IdStandard, IdError> {
         let b = s.as_bytes();
-        let err = |reason| Err(IdError::new("ProviderID", s, reason));
-        if b.len() < 2 || !b[0].is_ascii_alphabetic() || !b[1].is_ascii_alphabetic() {
-            return err("a ProviderID starts with a two-letter country code");
+        let err = |at, reason| Err(IdError::new("ProviderID", s, or_separator(b, at, reason), at));
+        if let Some(at) = first_bad(b, 0, 2, |c| c.is_ascii_alphabetic()) {
+            return err(at, "a ProviderID starts with a two-letter country code");
         }
-        let (rest, separated) =
-            if b.get(2).is_some_and(|c| is_separator(*c)) { (&b[3..], true) } else { (&b[2..], false) };
-        if rest.len() != 3 || !rest.iter().all(u8::is_ascii_alphanumeric) {
-            return err("a ProviderID is a two-letter country code and three alphanumeric characters");
+        let i = 2 + usize::from(b.get(2).is_some_and(|c| is_separator(*c)));
+        if let Some(at) = first_bad(b, i, 3, |c| c.is_ascii_alphanumeric()) {
+            return err(at, "the provider part of a ProviderID is three alphanumeric characters");
+        }
+        if b.len() > i + 3 {
+            return err(i + 3, "a ProviderID ends after its three-character provider part");
         }
         // The spec lists `DE8EO` and `DE-8EO` under *both* the ISO and the DIN heading and adds
         // `DE*8EO` under DIN, so no provider id distinguishes the two grammars. Claiming one
         // would make `DE-8EO` and `DE*8EO` — the same EMP — compare unequal.
-        let _ = separated;
         Ok(IdStandard::Either)
     }
 
@@ -654,36 +800,76 @@ oicp_id! {
 
 impl ChargingPoolId {
     fn classify(s: &str) -> Result<IdStandard, IdError> {
-        let b = s.as_bytes();
-        let err = |reason| Err(IdError::new("ChargingPoolID", s, reason));
-        let mut i = 0;
-        if b.len() < 2 || !b[0].is_ascii_alphabetic() || !b[1].is_ascii_alphabetic() {
-            return err("a ChargingPoolID starts with a two-letter country code");
-        }
-        i += 2;
-        if b.get(i) == Some(&b'*') {
-            i += 1;
-        }
-        if b.len() < i + 3 || !b[i..i + 3].iter().all(u8::is_ascii_alphanumeric) {
-            return err("the operator part of a ChargingPoolID is three alphanumeric characters");
-        }
-        i += 3;
-        if b.get(i) == Some(&b'*') {
-            i += 1;
-        }
-        if b.get(i).is_none_or(|c| !c.eq_ignore_ascii_case(&b'P')) {
-            return err("a ChargingPoolID has a 'P' after the operator part, marking it as a pool");
-        }
-        i += 1;
-        let rest = &b[i..];
-        if rest.is_empty() || rest.len() > 30 {
-            return err("the pool part of a ChargingPoolID is 1 to 30 characters");
-        }
-        if !rest.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'*') {
-            return err("the pool part of a ChargingPoolID is alphanumeric with optional '*' separators");
-        }
-        Ok(IdStandard::Iso)
+        iso_with_marker(
+            "ChargingPoolID",
+            s,
+            b'P',
+            &IsoReasons {
+                country: "a ChargingPoolID starts with a two-letter country code",
+                operator: "the operator part of a ChargingPoolID is three alphanumeric characters",
+                marker: "a ChargingPoolID has a 'P' after the operator part, marking it as a pool",
+                instance: "the pool id of a ChargingPoolID is up to 30 letters, digits and '*'",
+                empty: "the pool id after the 'P' has no letter or digit",
+            },
+        )
+        .map(|()| IdStandard::Iso)
     }
+}
+
+/// The reasons [`iso_with_marker`] gives, in the words of the identifier type it checks.
+struct IsoReasons {
+    country: &'static str,
+    operator: &'static str,
+    marker: &'static str,
+    instance: &'static str,
+    empty: &'static str,
+}
+
+/// `[A-Za-z]{2} \*? [A-Za-z0-9]{3} \*? <marker> [A-Za-z0-9\*]{1,30}` with a letter or digit in the
+/// instance part — the ISO EvseID and the ChargingPoolID grammar.
+fn iso_with_marker(type_name: &'static str, s: &str, marker: u8, r: &IsoReasons) -> Result<(), IdError> {
+    let b = s.as_bytes();
+    let err = |at, reason| Err(IdError::new(type_name, s, or_separator(b, at, reason), at));
+    if let Some(at) = first_bad(b, 0, 2, |c| c.is_ascii_alphabetic()) {
+        return err(at, r.country);
+    }
+    let i = 2 + usize::from(b.get(2) == Some(&b'*'));
+    if let Some(at) = first_bad(b, i, 3, |c| c.is_ascii_alphanumeric()) {
+        return err(at, r.operator);
+    }
+    let i = i + 3 + usize::from(b.get(i + 3) == Some(&b'*'));
+    if !b.get(i).is_some_and(|c| c.eq_ignore_ascii_case(&marker)) {
+        return err(i, r.marker);
+    }
+    instance(type_name, s, i + 1, 30, |c| c.is_ascii_alphanumeric() || c == b'*', r.instance, r.empty)
+}
+
+/// `\+? [0-9]{1,3} \* [0-9]{3}` — the DIN country and operator; returns the offset after them.
+fn din_operator(
+    type_name: &'static str,
+    s: &str,
+    country: &'static str,
+    separator: &'static str,
+    operator: &'static str,
+) -> Result<usize, IdError> {
+    let b = s.as_bytes();
+    let err = |at, reason| Err(IdError::new(type_name, s, reason, at));
+    let start = usize::from(b.first() == Some(&b'+'));
+    let digits = b[start..].iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return err(start, or_separator(b, start, country));
+    }
+    if digits > 3 {
+        return err(start + 3, country);
+    }
+    let i = start + digits;
+    if b.get(i) != Some(&b'*') {
+        return err(i, separator);
+    }
+    if let Some(at) = first_bad(b, i + 1, 3, |c| c.is_ascii_digit()) {
+        return err(at, or_separator(b, at, operator));
+    }
+    Ok(i + 4)
 }
 
 // --- SessionID ----------------------------------------------------------------------------
@@ -729,16 +915,24 @@ impl SessionId {
     }
 
     fn check(s: &str) -> Result<(), IdError> {
-        let err = |reason| Err(IdError::new("SessionID", s, reason));
-        let groups: Vec<&str> = s.split('-').collect();
-        if groups.len() != 5 {
-            return err("a SessionID has five '-'-separated groups");
-        }
-        let expected = [8usize, 4, 4, 4, 12];
-        for (group, want) in groups.iter().zip(expected) {
-            if group.len() != want || !group.bytes().all(|c| c.is_ascii_alphanumeric()) {
-                return err("a SessionID is 8-4-4-4-12 alphanumeric characters");
+        const REASON: &str = "a SessionID is five '-'-separated groups of 8-4-4-4-12 letters and digits";
+        let b = s.as_bytes();
+        let err = |at| Err(IdError::new("SessionID", s, REASON, at));
+        let mut i = 0;
+        for (n, len) in [8, 4, 4, 4, 12].into_iter().enumerate() {
+            if n > 0 {
+                if b.get(i) != Some(&b'-') {
+                    return err(i);
+                }
+                i += 1;
             }
+            if let Some(at) = first_bad(b, i, len, |c| c.is_ascii_alphanumeric()) {
+                return err(at);
+            }
+            i += len;
+        }
+        if b.len() > i {
+            return err(i);
         }
         Ok(())
     }
@@ -871,21 +1065,22 @@ impl Uid {
     }
 
     fn check(s: &str) -> Result<(), IdError> {
-        if !matches!(s.len(), 8 | 14 | 20) {
-            return Err(IdError::new("UID", s, "an RFID UID is 8, 14 or 20 characters"));
+        if let Some(at) = s.bytes().position(|c| !c.is_ascii_hexdigit()) {
+            return Err(IdError::new("UID", s, "an RFID UID is hexadecimal", at));
         }
-        if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(IdError::new("UID", s, "an RFID UID is hexadecimal"));
+        if !matches!(s.len(), 8 | 14 | 20) {
+            return Err(IdError::new("UID", s, "an RFID UID is 8, 14 or 20 characters", s.len()));
         }
         // The specification writes `[0-9A-F]`. Readers that emit lower case are common, so a
         // lowercase UID must *decode* — `new_unchecked` accepts it, `Eq` matches it against its
         // uppercase twin, and `canonical()` gives the key. But this crate does not *emit* one,
         // because a case-sensitive peer would not match it.
-        if s.bytes().any(|c| c.is_ascii_lowercase()) {
+        if let Some(at) = s.bytes().position(|c| c.is_ascii_lowercase()) {
             return Err(IdError::new(
                 "UID",
                 s,
                 "the specification writes an RFID UID in uppercase hexadecimal",
+                at,
             ));
         }
         Ok(())
@@ -1575,5 +1770,180 @@ mod tests {
         assert_eq!(serde_json::to_string(&all).unwrap(), r#""*""#);
         let one: ProviderIdOrAll = "DE-8EO".parse().unwrap();
         assert!(!one.is_all());
+    }
+}
+
+/// One verdict at the roaming layer: where OICP's grammar and ocpi-kit's/emob-core's coincide, the
+/// three crates must accept and refuse the same ids, at the same position.
+#[cfg(test)]
+mod agreement {
+    use super::*;
+
+    enum Verdict {
+        Ok,
+        /// Refused for a misplaced separator at this character position.
+        Separator(usize),
+        /// Refused: the outlet has no letter or digit.
+        Empty,
+        /// Refused for another rule.
+        Other,
+    }
+
+    /// emob's shared EVSE cases (`emob-roam/tests/the_same_id.rs`), with ocpi-kit 0.9's verdicts.
+    const SHARED: &[(&str, Verdict)] = &[
+        ("DE*AB7*E840*6487", Verdict::Ok),
+        ("DEAB7E8406487", Verdict::Ok),
+        ("deab7e1", Verdict::Ok),
+        ("NL*TNM*E1*", Verdict::Ok),
+        ("NLTNM*E1", Verdict::Ok),
+        ("DE*AB7E1", Verdict::Ok),
+        ("N*LTNM*E1", Verdict::Separator(1)),
+        ("NLT*NM*E1", Verdict::Separator(3)),
+        ("***NLTNME1", Verdict::Separator(0)),
+        ("NL**TNM*E1", Verdict::Separator(3)),
+        ("NL*TNM**E1", Verdict::Separator(7)),
+        ("NL*TNM*E", Verdict::Empty),
+        ("NL*TNM*E*", Verdict::Empty),
+        ("NL*TNM*E***", Verdict::Empty),
+        ("NLTNME", Verdict::Empty),
+        ("DEAB7E***", Verdict::Empty),
+        ("DE-AB7-E840", Verdict::Other),
+        ("NLTNMX1", Verdict::Other),
+        ("NLTNM", Verdict::Other),
+    ];
+
+    #[test]
+    fn an_evse_id_gets_the_verdict_ocpi_kit_and_emob_core_give() {
+        for (raw, verdict) in SHARED {
+            let ours = EvseId::new(*raw);
+            match verdict {
+                Verdict::Ok => assert!(ours.is_ok(), "{raw}: {ours:?}"),
+                Verdict::Separator(at) => {
+                    let e = ours.expect_err(raw);
+                    assert_eq!((e.reason(), e.position()), ("unexpected separator", *at), "{raw}: {e}");
+                }
+                Verdict::Empty => assert!(ours.expect_err(raw).is_empty_instance(), "{raw}"),
+                Verdict::Other => assert!(ours.is_err_and(|e| !e.is_empty_instance()), "{raw}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_of_separators_only_names_nothing_in_any_grammar() {
+        for raw in ["+49*810****", "49*810**", "+49*810*"] {
+            let e = EvseId::new(raw).expect_err(raw);
+            assert!(e.is_empty_instance(), "{raw}: {e}");
+            assert!(e.reason().contains("no digit"), "{raw}: {e}");
+        }
+        for raw in ["IT*123*P**", "IT123P", "IT*123*P*"] {
+            assert!(ChargingPoolId::new(raw).expect_err(raw).is_empty_instance(), "{raw}");
+        }
+        // A separator beside a real character is still fine.
+        for raw in ["49*810*000*", "+49*810**438", "IT*123*P456*", "NLTNME1*"] {
+            assert!(EvseId::new(raw).is_ok() || ChargingPoolId::new(raw).is_ok(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_decoded_record_with_an_empty_outlet_is_reported_not_dropped() {
+        let id: EvseId = serde_json::from_str(r#""DEAB7E*""#).unwrap();
+        assert_eq!(id.as_str(), "DEAB7E*");
+        assert!(!id.is_well_formed());
+        assert!(Validate::validate(&id).is_err());
+    }
+
+    #[test]
+    fn a_refusal_comes_from_the_grammar_the_input_was_closer_to() {
+        let cases: &[(&str, usize, &str)] = &[
+            ("N*LTNM*E1", 1, "unexpected separator"),
+            ("NL*T*NM*E1", 4, "unexpected separator"),
+            ("+49*81*000", 6, "unexpected separator"),
+            ("+49*8A0*1", 5, "the operator part of a DIN EvseID is exactly three digits"),
+            ("+4999*810*1", 4, "the country code of a DIN EvseID is 1 to 3 digits (ITU-T E.164)"),
+            ("NLTNMX1", 5, "an ISO EvseID has an 'E' after the operator part"),
+            ("DE*AB7*E\u{e9}1", 8, "the outlet id of an ISO EvseID is up to 30 letters, digits and '*'"),
+        ];
+        for (raw, at, reason) in cases {
+            let e = EvseId::new(*raw).expect_err(raw);
+            assert_eq!((e.position(), e.reason()), (*at, *reason), "{raw}: {e}");
+        }
+        let e = EvcoId::new("DE-8EO-XAet5e4XY-3").unwrap_err();
+        assert_eq!((e.position(), e.reason()), (7, "an ISO EvcoID prefixes its instance part with 'C'"));
+        let e = OperatorId::new("DE*A3").unwrap_err();
+        assert_eq!(e.position(), 5, "ended early: the position is the length");
+        assert_eq!(SessionId::new("b2688855-7f00-0002-6d8e48d883f6abb6").unwrap_err().position(), 23);
+        assert_eq!(Uid::new("3A2B1C4g").unwrap_err().position(), 7);
+    }
+
+    #[test]
+    fn every_refusal_carries_a_position_within_the_input() {
+        for raw in ["", "*", "D", "DE*", "+", "+49", "+49*", "+49*810", "€€€", "DE*AB7*E1-2"] {
+            for e in [
+                EvseId::new(raw).err(),
+                EvcoId::new(raw).err(),
+                OperatorId::new(raw).err(),
+                ProviderId::new(raw).err(),
+                ChargingPoolId::new(raw).err(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(e.position() <= raw.chars().count(), "{raw}: {e}");
+                assert!(e.to_string().contains(&format!("at position {}", e.position())), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_never_prints_a_control_character_it_was_given() {
+        let e = EvseId::new("DE*AB7*E\u{1b}[2J").unwrap_err();
+        let text = e.to_string();
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains(r"\u{1b}"), "{text}");
+    }
+
+    #[test]
+    fn a_refusal_can_be_logged_without_the_identifier() {
+        let raw = "DE-8EO-XAet5e4XY-3";
+        let e = EvcoId::new(raw).unwrap_err();
+        assert!(!e.reason().contains(raw));
+        assert!(!e.reason().contains("8EO"));
+    }
+
+    #[test]
+    fn a_huge_id_is_refused_in_linear_time() {
+        let mut raw = "DE*AB7*E".to_owned() + &"1".repeat(1 << 20);
+        raw.push('!');
+        let started = std::time::Instant::now();
+        let e = EvseId::new(raw.as_str()).unwrap_err();
+        assert_eq!(e.position(), raw.len() - 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_check_character_is_verified_but_never_decides_a_verdict() {
+        let ok: EvcoId = "DE-8AA-CA2B3C4D5-L".parse().unwrap();
+        assert_eq!(ok.verify_check_character(), Ok(()));
+        assert_eq!("de8aaca2b3c4d5l".parse::<EvcoId>().unwrap().verify_check_character(), Ok(()));
+
+        let typo: EvcoId = "DE-8AA-CA2B3C4D5-X".parse().unwrap();
+        assert_eq!(typo.verify_check_character(), Err(CheckCharacterMismatch { expected: 'L', found: 'X' }));
+
+        // DIN SPEC 91286: NLTNM122045 → 0.
+        let din: EvcoId = "NL*TNM*122045*0".parse().unwrap();
+        assert_eq!(din.standard(), IdStandard::Din);
+        assert_eq!(din.check_character(), Some('0'));
+        assert!("NL*TNM*122045*1".parse::<EvcoId>().unwrap().verify_check_character().is_err());
+
+        // Hubject's own example: parses and validates, and its check character is wrong.
+        let example: EvcoId = "DE-8EO-CAet5e4XY-3".parse().unwrap();
+        assert!(Validate::validate(&example).is_ok());
+        assert_eq!(
+            example.verify_check_character(),
+            Err(CheckCharacterMismatch { expected: 'T', found: '3' })
+        );
+
+        // A value that does not parse has nothing to verify.
+        assert_eq!(EvcoId::new_unchecked("garbage").check_character(), None);
     }
 }

@@ -212,7 +212,7 @@ mod tests {
         let plan = PushPlanner::plan(&fleet, &fleet);
         assert!(plan.is_empty());
         assert_eq!(plan.unchanged, 2);
-        assert!(plan.into_requests(&"DE*ABC".parse().unwrap(), &Text::new("ABC").unwrap()).is_empty());
+        assert_eq!(plan.into_requests(&"DE*ABC".parse().unwrap(), &Text::new("ABC").unwrap()), []);
     }
 
     #[test]

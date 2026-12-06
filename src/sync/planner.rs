@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(since.as_str(), "2026-08-31T11:00:00.000Z");
         assert!(request.is_delta());
         // The delta carries no filters, so it cannot go stale — and it validates.
-        assert!(request.conflicting_filters().is_empty());
+        assert_eq!(request.conflicting_filters(), Vec::<&str>::new());
         assert!(request.validate().is_ok());
         // The watermark to commit is *now*, less the skew guard — not the old one.
         assert_eq!(watermark.as_str(), "2026-08-31T11:55:00Z");

@@ -284,6 +284,13 @@ fn identify(value: &str) -> Result<(), String> {
         println!("  standard {}", id.standard());
         println!("  provider {}", id.provider_id());
         println!("  key      {}", id.canonical());
+        match id.verify_check_character() {
+            Ok(()) => println!("  check    {} ✓", id.check_character().unwrap_or('?')),
+            Err(e) => println!(
+                "  check    {} ✗ expected {} — a typo, or an id issued without one",
+                e.found, e.expected
+            ),
+        }
         found = true;
     }
     if let Ok(id) = value.parse::<OperatorId>() {
@@ -307,7 +314,36 @@ fn identify(value: &str) -> Result<(), String> {
         found = true;
     }
 
-    if found { Ok(()) } else { Err(format!("{value:?} is not a well-formed OICP identifier of any kind")) }
+    if found {
+        return Ok(());
+    }
+    // Nothing parsed: say why in the terms of the type the value came closest to.
+    let closest = [
+        EvseId::new(value).err(),
+        EvcoId::new(value).err(),
+        OperatorId::new(value).err(),
+        ProviderId::new(value).err(),
+        SessionId::new(value).err(),
+        Uid::new(value).err(),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|e| std::cmp::Reverse(e.position())); // the first-listed type on a tie
+    Err(match closest {
+        Some(e) => {
+            // Escaped, so a control character in the input cannot reach the terminal; the caret
+            // counts the escaped width of what precedes it.
+            let width: usize = value.chars().take(e.position()).map(|c| c.escape_debug().count()).sum();
+            format!(
+                "not an OICP identifier; closest is {}:\n  {}\n  {:>width$}^ {}",
+                e.type_name(),
+                value.escape_debug(),
+                "",
+                e.reason()
+            )
+        }
+        None => format!("{value:?} is not an OICP identifier"),
+    })
 }
 
 fn check_cdr(file: Option<&str>, evse: Option<&str>, products: &[String]) -> Result<(), String> {

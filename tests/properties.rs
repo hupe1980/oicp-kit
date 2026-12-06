@@ -64,6 +64,36 @@ proptest! {
         prop_assert_eq!(spaced.operator_id(), packed.operator_id());
     }
 
+    /// A `*` carries no meaning, so an instance of separators only names no charging spot — in
+    /// either grammar — and is refused as such.
+    #[test]
+    fn an_instance_of_separators_only_is_refused(
+        country in "[A-Z]{2}", operator in "[A-Z0-9]{3}", stars in 0usize..32,
+        din_country in "[0-9]{1,3}", din_operator in "[0-9]{3}",
+    ) {
+        let outlet = "*".repeat(stars);
+        let iso = EvseId::new(format!("{country}*{operator}*E{outlet}")).unwrap_err();
+        prop_assert!(iso.is_empty_instance(), "{}", iso);
+        let din = EvseId::new(format!("+{din_country}*{din_operator}*{outlet}")).unwrap_err();
+        prop_assert!(din.is_empty_instance(), "{}", din);
+    }
+
+    /// Every refusal points inside the input, or just past its end when it ended too early.
+    #[test]
+    fn a_refusal_points_into_the_input(text in ".{0,40}") {
+        let chars = text.chars().count();
+        for error in [
+            EvseId::new(text.as_str()).err(),
+            EvcoId::new(text.as_str()).err(),
+            OperatorId::new(text.as_str()).err(),
+            ProviderId::new(text.as_str()).err(),
+            SessionId::new(text.as_str()).err(),
+            Uid::new(text.as_str()).err(),
+        ].into_iter().flatten() {
+            prop_assert!(error.position() <= chars, "{}", error);
+        }
+    }
+
     /// Any string decodes — the page must not fail — and is reported if malformed.
     #[test]
     fn any_string_decodes_as_an_identifier_and_round_trips(text in ".{0,40}") {

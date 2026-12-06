@@ -1,7 +1,7 @@
 +++
 title = "Identifiers"
 weight = 10
-description = "Two grammars per field, why the wire form must survive, and how equality works."
+description = "OICP identifiers in Rust: ISO 15118 and DIN SPEC 91286 grammars, wire-exact round trips, semantic equality, refusals with positions, and contract-id check characters."
 +++
 
 Every OICP identifier accepts **two** encodings, and the specification gives one regular expression
@@ -73,8 +73,40 @@ examples under *both* headings. So a provider identifier's standard is
 [`IdStandard::Either`](https://docs.rs/oicp-kit/latest/oicp_kit/types/enum.IdStandard.html), and
 `DE-8EO`, `DE*8EO` and `DE8EO` all compare equal — which is what they are.
 
-Modelling this wrongly is not hypothetical: it is a bug this crate had, caught by its own test
-suite, before the equality rule was relaxed for that one type.
+## When an identifier is refused
+
+`new` and `parse` refuse with an `IdError` that names the rule and the zero-based character
+position that broke it. For types with two grammars, the reason comes from the grammar the input
+was closer to:
+
+```rust
+let e = EvseId::new("N*LTNM*E1").unwrap_err();
+assert_eq!(e.position(), 1);
+assert_eq!(e.reason(), "unexpected separator");
+// "N*LTNM*E1" is not a valid EvseID at position 1: unexpected separator
+```
+
+`reason()` and `position()` never contain the rejected text, so a refusal can be logged without
+the identifier — a contract id is personal data. `Display` escapes control characters.
+
+A `*` carries no meaning, so an id whose instance part is separators only names no charging spot.
+`DEAB7E***`, `+49*810****` and `IT*123*P**` match the specification's regular expression but are
+refused, with `is_empty_instance()`, exactly as ocpi-kit and emob refuse them.
+
+## Check characters
+
+A contract id ends in a check character that guards against transcription errors. OICP's pattern
+does not require it to be correct — Hubject's own example `DE-8EO-CAet5e4XY-3` is not — so it never
+decides whether an id parses or validates. Ask for it when it matters, at onboarding or data entry:
+
+```rust
+let typo: EvcoId = "DE-8AA-CA2B3C4D5-X".parse()?;
+let mismatch = typo.verify_check_character().unwrap_err();
+assert_eq!((mismatch.expected, mismatch.found), ('L', 'X'));
+```
+
+ISO ids use the ISO 15118-1 / eMI3 algorithm, DIN ids DIN SPEC 91286. A matching check character
+proves the id was copied correctly, not that the contract exists.
 
 ## Malformed identifiers still arrive
 

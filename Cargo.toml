@@ -6,21 +6,21 @@ default-members = ["."]
 
 [package]
 name = "oicp-kit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "OICP (Open InterCharge Protocol) toolkit for EV roaming through Hubject: spec-exact typed models for OICP 2.3, mTLS client, axum server, EVSE delta sync, CDR pre-flight and a Hubject broker simulator."
+description = "OICP 2.3 (Open InterCharge Protocol) for Rust: EV charging roaming through Hubject for CPOs and EMPs — typed wire model, mTLS client, axum server, EVSE delta sync, CDR pre-flight and a Hubject simulator."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/oicp-kit"
-homepage = "https://github.com/hupe1980/oicp-kit"
+homepage = "https://hupe1980.github.io/oicp-kit"
 documentation = "https://docs.rs/oicp-kit"
 authors = ["hupe1980"]
 readme = "README.md"
-keywords = ["oicp", "hubject", "ev", "charging", "roaming"]
+keywords = ["oicp", "hubject", "ev-charging", "e-mobility", "roaming"]
 categories = ["network-programming", "web-programming", "api-bindings"]
 # Authoritative, because `cargo package` does not always honour `.gitignore` — it shipped
 # 1282 files of `cargo mutants` output that git was ignoring perfectly well.
-exclude = ["/specs", "/.github", "/site", "/xtask", "/concepts", "/fuzz", "mutants.out*"]
+exclude = ["/specs", "/.specify", "/.claude", "/.github", "/site", "/xtask", "/concepts", "/fuzz", "mutants.out*", "FEEDBACK_*.md"]
 
 [lib]
 name = "oicp_kit"

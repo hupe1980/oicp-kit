@@ -70,7 +70,7 @@ jobs:
 
       # A release claims to implement OICP 2.3 at the commits `PROTOCOL.md` pins. If Hubject has
       # edited the specification in place since, that claim is stale — update the pins, or the wire
-      # model, before shipping. Needs no local `specs/`.
+      # model, before shipping. Needs no local checkout of the specifications.
       - run: cargo run -p xtask --locked -- spec-sync --upstream
 
       - uses: EmbarkStudios/cargo-deny-action@v2

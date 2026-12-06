@@ -92,6 +92,7 @@
 
 mod ack;
 mod builder;
+mod check_character;
 mod common;
 mod datetime;
 mod defects;
@@ -128,8 +129,8 @@ pub use identification::{
     RfidMifareFamilyIdentification, RfidType,
 };
 pub use ids::{
-    ChargingPoolId, EvcoId, EvseId, IdError, IdStandard, OperatorId, ProviderId, ProviderIdOrAll, SessionId,
-    Uid,
+    ChargingPoolId, CheckCharacterMismatch, EvcoId, EvseId, IdError, IdStandard, OperatorId, ProviderId,
+    ProviderIdOrAll, SessionId, Uid,
 };
 pub use number::Number;
 pub use open_enum::UnknownVariant;

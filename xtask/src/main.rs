@@ -6,6 +6,7 @@
 //! cargo run -p xtask -- errata        # every recorded erratum still exists upstream
 //! cargo run -p xtask -- features      # every feature compiles on its own, warnings denied
 //! cargo run -p xtask -- seed-fuzz     # write conformant seeds into the fuzz corpus
+//! cargo run -p xtask -- fetch-specs   # clone Hubject's documents at their pinned commits
 //! cargo run -p xtask -- spec-sync     # the vendored specs match their pinned commits
 //! cargo run -p xtask -- spec-sync --upstream   # …and Hubject has not moved them since
 //! cargo run -p xtask -- all           # everything above
@@ -20,6 +21,12 @@ use std::process::ExitCode;
 /// Hubject edits the OICP 2.3 documents **in place**, with no version bump, so a pin is the only
 /// way to know whether the specification moved. `spec-sync` compares the local checkouts against
 /// these, and with `--upstream` asks the remotes what they hold now.
+/// Where the gitignored checkouts live. The specifications are CC BY-SA and are not redistributed.
+const REFERENCE: &str = "concepts/reference";
+
+/// What a check that needs the checkouts says when they are absent.
+const FETCH_HINT: &str = "Hubject's documents are not present; run `cargo run -p xtask -- fetch-specs`";
+
 const SPEC_PINS: &[(&str, &str, &str)] = &[
     ("oicp", "https://github.com/hubject/oicp", "119c5d5655694f89a013ab0ff1266a76299c2895"),
     ("oicp-cpo-2.3-api-doc", "https://github.com/hubject/oicp-cpo-2.3-api-doc", "f5a8e2f"),
@@ -38,10 +45,13 @@ fn main() -> ExitCode {
         "errata" => vec![errata(&root)],
         "features" => vec![features(&root)],
         "seed-fuzz" => vec![seed_fuzz(&root)],
+        "fetch-specs" => vec![fetch_specs(&root)],
         "spec-sync" => vec![spec_sync(&root, upstream)],
         "all" => vec![no_floats(&root), endpoints(&root), errata(&root), spec_sync(&root, upstream)],
         other => {
-            eprintln!("unknown task {other:?}; try: no-floats, endpoints, errata, spec-sync, seed-fuzz, all");
+            eprintln!(
+                "unknown task {other:?}; try: no-floats, endpoints, errata, features, fetch-specs, spec-sync, seed-fuzz, all"
+            );
             eprintln!("       spec-sync and all also take --upstream, which asks Hubject's remotes");
             return ExitCode::FAILURE;
         }
@@ -139,9 +149,9 @@ fn rust_files(directory: &Path) -> Vec<PathBuf> {
 /// The endpoint table in `src/transport/endpoint.rs` must list exactly the paths Hubject's OpenAPI
 /// documents define. A Hubject revision then shows up as a failing job rather than a 404.
 fn endpoints(root: &Path) -> Check {
-    let specs = root.join("specs");
+    let specs = root.join(REFERENCE);
     if !specs.is_dir() {
-        return Err(Failure::Skipped("endpoints: specs/ is not present (it is gitignored)".into()));
+        return Err(Failure::Skipped(format!("endpoints: {FETCH_HINT}")));
     }
 
     let mut declared: Vec<String> = vec![];
@@ -189,9 +199,9 @@ fn endpoints(root: &Path) -> Check {
 /// Every erratum recorded in `src/types/errata.rs` must still be a real disagreement between
 /// Hubject's documents. One that Hubject fixes should be removed, not left as a stale claim.
 fn errata(root: &Path) -> Check {
-    let specs = root.join("specs");
+    let specs = root.join(REFERENCE);
     if !specs.is_dir() {
-        return Err(Failure::Skipped("errata: specs/ is not present (it is gitignored)".into()));
+        return Err(Failure::Skipped(format!("errata: {FETCH_HINT}")));
     }
 
     let read = |relative: &str| std::fs::read_to_string(specs.join(relative)).unwrap_or_default();
@@ -263,7 +273,7 @@ fn errata(root: &Path) -> Check {
 /// Run on a schedule in CI: a Hubject edit then arrives as a reviewable PR rather than as a
 /// difference between what the code says and what the protocol does.
 fn spec_sync(root: &Path, upstream: bool) -> Check {
-    let specs = root.join("specs");
+    let specs = root.join(REFERENCE);
     let mut drifted = vec![];
 
     // Half one: the working copy is what this crate was written against.
@@ -271,17 +281,17 @@ fn spec_sync(root: &Path, upstream: bool) -> Check {
         for (directory, url, pin) in SPEC_PINS {
             let path = specs.join(directory);
             if !path.is_dir() {
-                drifted.push(format!("{directory} is missing; clone it from {url}"));
+                drifted.push(format!("{directory} is missing; run `cargo run -p xtask -- fetch-specs`"));
                 continue;
             }
             match git(&["-C", &path.to_string_lossy(), "rev-parse", "HEAD"]) {
                 Some(head) if head.starts_with(pin) => {}
                 Some(head) => drifted.push(format!("the local {directory} is at {head}, pinned at {pin}")),
-                None => drifted.push(format!("{directory} is not a git checkout; clone it from {url}")),
+                None => drifted.push(format!("{directory} is not a git checkout of {url}")),
             }
         }
     } else if !upstream {
-        return Err(Failure::Skipped("spec-sync: specs/ is not present (it is gitignored)".into()));
+        return Err(Failure::Skipped(format!("spec-sync: {FETCH_HINT}")));
     }
 
     // Half two, and the one that matters: Hubject edits these documents in place. Nothing local
@@ -478,6 +488,27 @@ fn to_json<T: serde::Serialize>(value: &T) -> String {
 }
 
 /// Runs `git` and returns its trimmed standard output, or `None` if it could not run.
+// --- fetch specs ----------------------------------------------------------------------------
+
+/// Clones each Hubject repository at its pin, or moves an existing checkout to it, so `endpoints`,
+/// `errata` and `spec-sync` have something to read. CI runs this; so does a new contributor.
+fn fetch_specs(root: &Path) -> Check {
+    let reference = root.join(REFERENCE);
+    std::fs::create_dir_all(&reference).map_err(|e| Failure::Failed(format!("fetch-specs: {e}")))?;
+    for (directory, url, pin) in SPEC_PINS {
+        let path = reference.join(directory);
+        let path = path.to_string_lossy();
+        if !Path::new(path.as_ref()).is_dir() && git(&["clone", "--quiet", url, &path]).is_none() {
+            return Err(Failure::Failed(format!("fetch-specs: could not clone {url}")));
+        }
+        let _ = git(&["-C", &path, "fetch", "--quiet", "origin"]);
+        if git(&["-C", &path, "checkout", "--quiet", "--detach", pin]).is_none() {
+            return Err(Failure::Failed(format!("fetch-specs: {directory} has no commit {pin}")));
+        }
+    }
+    Ok(format!("fetch-specs: {} repositories at their pinned commits", SPEC_PINS.len()))
+}
+
 fn git(args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("git").args(args).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())

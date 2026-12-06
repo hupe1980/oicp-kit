@@ -141,7 +141,7 @@ mod tests {
                 "{} does not cite a partner report",
                 defect.id
             );
-            assert!(!defect.consequence.is_empty());
+            assert_ne!(defect.consequence, "");
         }
     }
 
