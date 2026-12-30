@@ -1,38 +1,33 @@
-//! Any sequence of deltas must leave the repository in a consistent state, and never panic.
-//!
-//! `tests/properties.rs` proves convergence for generated sequences. This looks for the inputs a
-//! generator would not think of: a delete for a record that was never inserted, an unknown
-//! `deltaType`, the same record twice on one page.
+//! Any page of records leaves the copy consistent, however odd: a delete for a record that was never
+//! inserted, an unknown `deltaType`, the same record twice.
 
 #![no_main]
 
+use futures_util::FutureExt as _;
 use libfuzzer_sys::fuzz_target;
 use oicp_kit::emp::PullEvseDataRecord;
-use oicp_kit::sync::{self, InMemoryEvseRepository};
+use oicp_kit::sync::{InMemoryEvseRepository, Planner};
+use oicp_kit::testkit::page_of;
+use oicp_kit::types::GeoCoordinatesFormat;
+
+fn apply(copy: &mut InMemoryEvseRepository, records: Vec<PullEvseDataRecord>) {
+    let planner = Planner::new("DE-DCB".parse().unwrap(), GeoCoordinatesFormat::Google);
+    let mut pull = planner.begin_baseline();
+    pull.apply_records(copy, page_of(records)).now_or_never().expect("in memory").expect("in memory");
+}
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(text) = std::str::from_utf8(data) else { return };
-    // A page of records, as a peer would send it.
-    let Ok(records) = serde_json::from_str::<Vec<PullEvseDataRecord>>(text) else { return };
+    let Ok(records) = serde_json::from_slice::<Vec<PullEvseDataRecord>>(data) else { return };
     if records.len() > 500 {
         return;
     }
 
-    let mut repository = InMemoryEvseRepository::new();
-    let outcome = sync::apply(&mut repository, records.clone()).expect("in-memory apply cannot fail");
+    let mut once = InMemoryEvseRepository::new();
+    apply(&mut once, records.clone());
+    assert!(once.len() <= records.len());
+    assert!(once.iter().all(|record| record.delta_type.is_none()), "deltaType must not be stored");
 
-    // Every record was accounted for exactly once.
-    assert_eq!(outcome.total(), records.len() as u64);
-
-    // Applying the same page again is idempotent in what it leaves behind, so a retried page is
-    // harmless — the property a crawl that loses its connection depends on.
-    let before = repository.keys().into_iter().cloned().collect::<Vec<_>>();
-    sync::apply(&mut repository, records).expect("in-memory apply cannot fail");
-    let after = repository.keys().into_iter().cloned().collect::<Vec<_>>();
-    assert_eq!(before, after, "applying a page twice changed the world");
-
-    // Nothing stored carries the tag that describes the pull rather than the charging point.
-    for record in repository.iter() {
-        assert!(record.delta_type.is_none(), "deltaType must not be stored");
-    }
+    let mut twice = once.clone();
+    apply(&mut twice, records);
+    assert_eq!(once, twice, "applying a page twice changed the copy");
 });

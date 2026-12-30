@@ -1,8 +1,19 @@
 +++
-title = "How it is verified"
+title = "Status and verification"
 weight = 20
-description = "What CI checks, and what each check would catch."
+description = "What is proven about oicp-kit and what is not: checks against Hubject's specification, property tests, mutual TLS tests, fuzzing and known limits."
 +++
+
+## Status
+
+| | |
+|---|---|
+| Wire model, endpoints, errata | checked against Hubject's published documents on every push |
+| Delta sync, retries, mutual TLS, callbacks | tested against `MockHubject` and local servers |
+| Hubject's QA or production system | **not tested**: that needs a contract and certificates |
+| Hubject's own integration test | **not a substitute**: only Hubject certifies a partner |
+| External security audit | **none** |
+| API stability | 0.x: a minor version may break the API |
 
 ## Against the specification
 
@@ -65,12 +76,20 @@ which of two rejections an over-short input receives cannot be killed at all.
   `HashMap` of charging points silently duplicates.
 * Any string decodes as an identifier and round-trips; it is either well-formed **or** reported.
 * Every number OICP can carry survives the JSON boundary exactly.
-* **Applying any sequence of deltas leaves the same state as a full pull.** This one found a real
-  bug: `deltaType` was being stored, so a delta-built copy could never equal a full-pull one.
-* Applying the same delta twice is the same as applying it once, so a retried page is harmless.
+* Applying any sequence of deltas leaves the same copy as a full pull.
+* Applying the same page twice is the same as applying it once.
 * A push plan replays onto the previous fleet to reproduce the current one, and never uses
   `fullLoad`.
 * Arbitrary unknown fields survive a round trip.
+
+## Failures
+
+`tests/delta_sync.rs` breaks a full pull after every page and checks that no record is lost and the
+next pull converges. It also covers data that moves between pages, records that do not decode, error
+answers in the shape of a page, and empty answers.
+
+`tests/tls.rs` runs the client over mutual TLS against a private certificate authority: the
+handshake, an untrusted server, a redirect and an oversized answer.
 
 ## Sequences
 
@@ -89,5 +108,5 @@ against your own service implementations.
   that only compiles when another happens to be on is caught.
 * `cargo doc --all-features` with `-D warnings`: every public item is documented, and every intra-
   doc link resolves.
-* `cargo deny check` for licences and advisories.
+* `cargo deny check` for licences and advisories, for the crate and for the fuzz targets.
 * `cargo bench` on a schedule.

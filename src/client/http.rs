@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use super::identity::{ClientIdentity, IdentityWarning};
 use super::retry::RetryPolicy;
 use crate::transport::{HubjectEnv, OicpError, Operation, PathId, Result};
-use crate::types::{Acknowledgement, Validate};
+use crate::types::Validate;
 
 /// How a client talks to Hubject.
 #[derive(Clone, Debug)]
@@ -24,6 +24,14 @@ pub struct ClientConfig {
     /// On by default. A non-conformant request is refused locally — with a JSON Pointer to the
     /// offending field — rather than by Hubject with `022 Data error` and no detail.
     pub validate_requests: bool,
+    /// The certificate authorities to accept a server from, as PEM. `None` uses the platform's.
+    ///
+    /// Hubject's servers present certificates from **Hubject's own CA**, which no platform ships:
+    /// put the CA certificate you were given at onboarding here. When set, nothing else is trusted.
+    pub trusted_ca_pem: Option<Vec<u8>>,
+    /// The largest answer to accept, in bytes. The default is 64 MiB; a full page of 2000 charging
+    /// points is a few.
+    pub max_response_bytes: usize,
 }
 
 impl Default for ClientConfig {
@@ -33,6 +41,8 @@ impl Default for ClientConfig {
             timeout: Duration::from_secs(30),
             retry: RetryPolicy::default(),
             validate_requests: true,
+            trusted_ca_pem: None,
+            max_response_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -64,10 +74,18 @@ impl Transport {
     pub fn new(config: ClientConfig, identity: Option<&ClientIdentity>) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .timeout(config.timeout)
-            .use_rustls_tls()
-            .tls_built_in_root_certs(true)
+            // OICP never redirects, and following one would send the body somewhere else.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("oicp-kit/", env!("CARGO_PKG_VERSION")));
 
+        if let Some(pem) = &config.trusted_ca_pem {
+            let authorities = reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|e| OicpError::transport_from("the trusted CA PEM could not be parsed", e))?;
+            if authorities.is_empty() {
+                return Err(OicpError::transport("the trusted CA PEM holds no certificate"));
+            }
+            builder = builder.tls_certs_only(authorities);
+        }
         if let Some(identity) = identity {
             let pem = reqwest::Identity::from_pem(identity.pem()).map_err(|e| {
                 OicpError::transport_from(
@@ -127,25 +145,20 @@ impl Transport {
     {
         let mut attempt = 0;
         loop {
-            match self.attempt(url, body).await {
+            let error = match self.attempt(url, body).await {
                 Ok(value) => return Ok(value),
-                Err(error) => {
-                    // `should_retry` weighs the failure *and* the operation: a lost remote start is
-                    // retryable at the transport layer but must not be repeated, because the first
-                    // one may have started a session.
-                    if self.config.retry.should_retry(operation, &error, attempt).is_none() {
-                        return Err(error);
-                    }
-                    let wait = self.config.retry.jittered_backoff(attempt, super::retry::random_permille());
-                    tracing::debug!(
-                        target: "oicp_kit::client",
-                        ?operation, attempt, ?wait, %error,
-                        "retrying after a retryable failure"
-                    );
-                    tokio::time::sleep(wait).await;
-                    attempt += 1;
-                }
-            }
+                Err(error) => error,
+            };
+            let Some(wait) = self.config.retry.delay(operation, &error, attempt) else {
+                return Err(error);
+            };
+            tracing::debug!(
+                target: "oicp_kit::client",
+                ?operation, attempt, ?wait, %error,
+                "retrying after a retryable failure"
+            );
+            tokio::time::sleep(wait).await;
+            attempt += 1;
         }
     }
 
@@ -154,39 +167,91 @@ impl Transport {
         B: Serialize,
         T: DeserializeOwned,
     {
-        let response = self
-            .http
-            .post(url)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| OicpError::transport_from(format!("POST {url} failed"), e))?;
-
+        let response = self.http.post(url).json(body).send().await.map_err(|e| send_error(url, e))?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| OicpError::transport_from(format!("the body of {url} could not be read"), e))?;
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+            .map(Duration::from_secs);
+        let bytes = self.read_body(url, response).await?;
 
         if !status.is_success() {
-            return Err(OicpError::Http { status: status.as_u16(), url: url.to_owned(), body: text });
+            return Err(OicpError::Http {
+                status: status.as_u16(),
+                url: url.to_owned(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+                retry_after,
+            });
         }
+        refusal(&bytes)?;
+        decode(&bytes)
+    }
 
-        // Hubject answers a refused operation with 200 and Result: false. Check that before
-        // decoding into `T`, so a caller can never mistake a refusal for a success.
-        if let Ok(ack) = serde_json::from_str::<Acknowledgement>(&text)
-            && !ack.is_success()
+    /// Reads an answer, giving up as soon as it exceeds the configured limit.
+    async fn read_body(&self, url: &str, mut response: reqwest::Response) -> Result<Vec<u8>> {
+        let limit = self.config.max_response_bytes;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| OicpError::transport_from(format!("the body of {url} could not be read"), e))?
         {
-            return Err(OicpError::rejected(ack));
+            if bytes.len() + chunk.len() > limit {
+                return Err(OicpError::Decode {
+                    message: format!("the answer of {url} is larger than {limit} bytes"),
+                    pointer: None,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
         }
-
-        decode(&text)
+        Ok(bytes)
     }
 }
 
-/// Decodes `text` as `T`, reporting where in the JSON it went wrong.
-fn decode<T: DeserializeOwned>(text: &str) -> Result<T> {
-    let deserializer = &mut serde_json::Deserializer::from_str(text);
+/// Tells a call that was never sent from one whose answer was lost, and names the cause.
+fn send_error(url: &str, error: reqwest::Error) -> OicpError {
+    if !error.is_connect() {
+        return OicpError::transport_from(format!("POST {url} failed"), error);
+    }
+    let mut cause: &dyn std::error::Error = &error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    let mut message = format!("{url}: {cause}");
+    // The TLS stack reports a refused server certificate only as text at this distance.
+    let untrusted = message.contains("invalid peer certificate");
+    if untrusted {
+        message.push_str(
+            "; Hubject's servers use Hubject's own certificate authority, so pass its certificate \
+             as `trusted_ca_pem`",
+        );
+    }
+    OicpError::Connect { message, retryable: !untrusted, source: Some(Box::new(error)) }
+}
+
+/// Hubject answers a refused operation with 200 and `Result: false`; this turns it into an error.
+///
+/// A page of EVSE data never mentions `Result`, and searching it for the word is far cheaper than
+/// parsing it to find that out.
+fn refusal(bytes: &[u8]) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Verdict {
+        #[serde(rename = "Result")]
+        result: Option<bool>,
+    }
+    if !core::str::from_utf8(bytes).is_ok_and(|text| text.contains(r#""Result""#)) {
+        return Ok(());
+    }
+    match serde_json::from_slice::<Verdict>(bytes) {
+        Ok(Verdict { result: Some(false) }) => Err(OicpError::rejected(decode(bytes)?)),
+        _ => Ok(()),
+    }
+}
+
+/// Decodes `bytes` as `T`, reporting where in the JSON it went wrong.
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let deserializer = &mut serde_json::Deserializer::from_slice(bytes);
     serde_path_to_error::deserialize(deserializer).map_err(|e| OicpError::Decode {
         pointer: Some(e.path().to_string()),
         message: e.into_inner().to_string(),
@@ -221,7 +286,7 @@ mod tests {
         struct Inner {
             value: u32,
         }
-        let Err(err) = decode::<Outer>(r#"{"inner":{"value":"not a number"}}"#) else {
+        let Err(err) = decode::<Outer>(br#"{"inner":{"value":"not a number"}}"#) else {
             panic!("a string is not a u32")
         };
         let OicpError::Decode { pointer, .. } = &err else { panic!("expected a decode error: {err}") };

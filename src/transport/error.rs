@@ -1,28 +1,37 @@
-//! `OicpError` — the four different ways an OICP call fails, kept apart.
+//! `OicpError` — the different ways an OICP call fails, kept apart.
+
+use core::time::Duration;
 
 use crate::types::{Acknowledgement, Code, StatusCode, Violations};
 
 /// Why an OICP call did not produce a usable answer.
 ///
-/// # Four failures, not one
-///
-/// OICP layers its failures, and collapsing them loses the information the caller needs to decide
-/// what to do:
-///
 /// | Variant | What happened | Retry? |
 /// |---|---|---|
-/// | [`Transport`](Self::Transport) | the request never got an answer | yes, with backoff |
+/// | [`Connect`](Self::Connect) | nothing was sent | yes, for every operation, unless the certificate was refused |
+/// | [`Transport`](Self::Transport) | the request got no answer; it may have arrived | yes, if repeating is harmless |
 /// | [`Http`](Self::Http) | the answer was a non-2xx status | on 5xx |
 /// | [`Rejected`](Self::Rejected) | `HTTP 200`, `Result: false` | ask the [`Code`] |
 /// | [`Decode`](Self::Decode) | the answer was not the message it should be | no |
 ///
-/// The third is the one that catches people out: Hubject answers a refused push with `HTTP 200`
-/// and a body saying it did not happen. A client that only checks the status code believes the
-/// push landed.
+/// `Rejected` is the one that catches people out: Hubject answers a refused push with `HTTP 200`
+/// and a body saying it did not happen.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OicpError {
-    /// The request never reached Hubject, or its answer never came back.
+    /// No connection was made, so nothing was sent and repeating the call is always safe.
+    #[error("could not connect: {message}")]
+    Connect {
+        /// What went wrong, down to its cause.
+        message: String,
+        /// Whether trying again could help. It cannot when the certificate was refused.
+        retryable: bool,
+        /// The underlying error.
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
+    /// The request may have reached Hubject, but no complete answer came back.
     #[error("the request to Hubject failed: {message}")]
     Transport {
         /// What went wrong.
@@ -43,8 +52,10 @@ pub enum OicpError {
         status: u16,
         /// The URL that was called.
         url: String,
-        /// As much of the body as was read, for the log.
+        /// The body, for the log.
         body: String,
+        /// How long the server asked to be left alone, from `Retry-After`.
+        retry_after: Option<Duration>,
     },
 
     /// Hubject answered `HTTP 200` and said the operation did not happen.
@@ -117,6 +128,22 @@ impl OicpError {
         Self::Transport { message: message.into(), source: Some(Box::new(source)) }
     }
 
+    /// `Err` when an answer that carries its own status reports a failure.
+    ///
+    /// # Errors
+    ///
+    /// [`Rejected`](Self::Rejected), with the status.
+    pub fn check_status(status: Option<&StatusCode>) -> Result<()> {
+        match status {
+            Some(status) if !status.is_success() => {
+                let mut acknowledgement = Acknowledgement::failure(status.code.clone());
+                acknowledgement.status_code = status.clone();
+                Err(Self::rejected(acknowledgement))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Builds a [`Rejected`](Self::Rejected) error from an acknowledgement that failed.
     #[must_use]
     pub fn rejected(acknowledgement: Acknowledgement) -> Self {
@@ -137,6 +164,7 @@ impl OicpError {
 
     /// Whether re-sending the identical request could plausibly succeed.
     ///
+    /// * Connection failures: yes, unless the certificate was refused.
     /// * Transport failures: yes — the request may never have arrived.
     /// * HTTP 5xx and 429: yes. Other HTTP statuses: no.
     /// * A rejection: only for the transient codes — [`Code::is_retryable`].
@@ -146,6 +174,7 @@ impl OicpError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
+            Self::Connect { retryable, .. } => *retryable,
             Self::Transport { .. } => true,
             Self::Http { status, .. } => *status >= 500 || *status == 429,
             Self::Rejected { status_code, .. } => status_code.code.is_retryable(),
@@ -179,7 +208,12 @@ mod tests {
     #[test]
     fn retryability_follows_the_layer_the_failure_came_from() {
         assert!(OicpError::transport("connection reset").is_retryable());
-        let http = |status| OicpError::Http { status, url: "https://x/api/oicp".into(), body: String::new() };
+        let http = |status| OicpError::Http {
+            status,
+            url: "https://x/api/oicp".into(),
+            body: String::new(),
+            retry_after: None,
+        };
         assert!(http(503).is_retryable());
         assert!(http(429).is_retryable());
         assert!(!http(400).is_retryable());
@@ -200,7 +234,12 @@ mod tests {
 
     #[test]
     fn a_long_error_body_is_truncated_in_the_message() {
-        let err = OicpError::Http { status: 500, url: "https://x/api/oicp".into(), body: "x".repeat(1000) };
+        let err = OicpError::Http {
+            status: 500,
+            url: "https://x/api/oicp".into(),
+            body: "x".repeat(1000),
+            retry_after: None,
+        };
         assert!(err.to_string().len() < 320, "{err}");
     }
 
@@ -212,6 +251,7 @@ mod tests {
             status: 404,
             url: "http://127.0.0.1:8080/evsepull/v23/providers/DE-DCB/data-records".into(),
             body: String::new(),
+            retry_after: None,
         };
         assert!(missing.to_string().contains("/api/oicp"), "{missing}");
 
@@ -219,11 +259,13 @@ mod tests {
             status: 404,
             url: "https://service.hubject.com/api/oicp/evsepull/v23/x".into(),
             body: String::new(),
+            retry_after: None,
         };
         assert!(!genuine.to_string().contains("hangs off"), "{genuine}");
 
         // The hint is for 404 only; a 500 on the same URL is not a path problem.
-        let server = OicpError::Http { status: 500, url: "http://x/y".into(), body: String::new() };
+        let server =
+            OicpError::Http { status: 500, url: "http://x/y".into(), body: String::new(), retry_after: None };
         assert!(!server.to_string().contains("hangs off"), "{server}");
     }
 }

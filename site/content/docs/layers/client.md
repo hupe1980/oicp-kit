@@ -1,20 +1,21 @@
 +++
-title = "Client"
+title = "OICP client with mutual TLS"
 weight = 20
-description = "Mutual TLS, streaming crawls, and retries that will not start a session twice."
+description = "Connect to Hubject from Rust: client certificate, Hubject's own CA, streaming pulls of EVSE data, and retries that never start a session twice."
 +++
 
-## Mutual TLS, checked locally
+## Mutual TLS
 
-OICP has no tokens. Authentication is the client certificate; authorisation is Hubject comparing
-your identifier against it.
+OICP has no tokens. Hubject identifies you by your client certificate, and its servers present
+certificates from **Hubject's own certificate authority**, which no operating system trusts. You
+need both files from your onboarding:
 
 ```rust
-let identity = ClientIdentity::from_pem_file("hubject-client.pem")?;
 let client = CpoClient::builder()
     .environment(HubjectEnv::Qa)
     .operator_id("DE*ABC".parse()?)
-    .identity(identity)
+    .identity(ClientIdentity::from_pem_file("hubject-client.pem")?)   // certificate and key
+    .trusted_ca_pem(std::fs::read("hubject-ca.pem")?)
     .build()?;
 
 if let Some(warning) = client.identity_warning() {
@@ -22,18 +23,31 @@ if let Some(warning) = client.identity_warning() {
 }
 ```
 
-The warning is a warning rather than a refusal for two reasons: a hub operator legitimately acts
-for bundled sub-partners whose identifiers are not in its certificate, and a certificate this crate
-cannot fully parse must not stop a partner from working.
+With `trusted_ca_pem`, only that authority is accepted. Without it, the platform's authorities are,
+which suits a proxy with a public certificate. A server that is not trusted is
+`OicpError::Connect`, with the reason and the setting that fixes it.
 
-`ClientIdentity`'s `Debug` never prints key material.
+The builder compares your identifier with the names in the certificate, as Hubject does on every
+request. A mismatch is a warning, because a hub operator legitimately acts for sub-partners that its
+certificate does not name.
 
-The default environment is `Qa`. A default that pushes to production would be a trap.
+The default environment is `Qa`.
 
-## Streaming crawls
+## Limits
 
-An unfiltered European `PullEvseData` is hundreds of thousands of records. The crawl holds one page
-at a time and yields per record:
+| `ClientConfig` | Default | |
+|---|---|---|
+| `timeout` | 30 s | for one request |
+| `max_response_bytes` | 64 MiB | a larger answer is refused, not buffered |
+| `retry` | see below | |
+| `validate_requests` | `true` | a non-conformant request is refused before it is sent |
+
+Redirects are never followed: OICP has none, and following one would send the body elsewhere.
+
+## Pulling EVSE data
+
+To keep a local copy, call `sync_evse_data`; see [EVSE delta sync](@/docs/layers/sync.md). To
+process a filtered pull record by record, crawl it. The crawl holds one page at a time:
 
 ```rust
 use futures_util::StreamExt;
@@ -55,49 +69,37 @@ while let Some(item) = stream.next().await {
 }
 ```
 
-A bad **record** costs one record: the page envelope is decoded first and each record on its own,
-so one operator's malformed `EvseDataRecord` does not cost the other 1999 — or every record after
-them. A failed **page** ends the crawl, because continuing past it would silently skip data.
+A bad record costs that record. A failed page ends the crawl, because going on would skip data
+without a word.
 
-## The pages a page claims
+A page says twice whether there is more, in `last` and in `totalPages`. When they disagree,
+`totalPages` decides, an empty page always ends the crawl, and the disagreement is yielded as
+`PageInconsistent`.
 
-A page says twice whether there is more — once in `last`, once in `totalPages` — and they can
-disagree. Neither is believed alone:
-
-* `last: true` on page 0 of 300 would end the crawl after a third of a percent of Europe, and every
-  count would read as a success. The crawl goes on by `totalPages` and yields a
-  `PageInconsistent`.
-* `last: false` on the final page, or a server that never advances `number`, would crawl forever.
-  `totalPages` bounds the walk whenever it is known; an empty page always ends it.
-
-Every disagreement is yielded rather than resolved in silence: a paging bug at the far end is worth
-knowing about before it shows up as a hole in the map.
-
-## Retries that know what they are retrying
+## Retries
 
 ```rust
 let policy = RetryPolicy::default();
 let lost = OicpError::transport("connection reset");
 
-assert!(policy.should_retry(Operation::PushEvseData, &lost, 0).is_some());
-assert!(policy.should_retry(Operation::AuthorizeRemoteStart, &lost, 0).is_none());
+assert!(policy.delay(Operation::PushEvseData, &lost, 0).is_some());
+assert!(policy.delay(Operation::AuthorizeRemoteStart, &lost, 0).is_none());
 ```
 
-A lost transport response may mean the request never arrived — or that it arrived and the *answer*
-was lost. For a remote start the second case means a retry could start a **second charging
-session**, so the four state-changing operations are not retried by default:
+| What happened | Tried again |
+|---|---|
+| no connection was made (`OicpError::Connect`) | yes, for every operation: nothing was sent |
+| the server's certificate is not trusted | no |
+| the answer was lost, or a `5xx` | yes, except for the operations below |
+| `429` or `503` with `Retry-After` | after that time, up to a minute; a longer wait is yours to schedule |
+| `Result: false` with `001`, `002`, `009`, `021`, `310` or `320` | yes, except for the operations below |
+| any other refusal | no, the answer would be the same |
 
-`AuthorizeRemoteStart`, `AuthorizeRemoteStop`, `AuthorizeRemoteReservationStart`,
-`AuthorizeRemoteReservationStop`.
+When the answer to a remote start is lost, the session may already be running, and a retry could
+start a second one. So `AuthorizeRemoteStart`, `AuthorizeRemoteStop`,
+`AuthorizeRemoteReservationStart` and `AuthorizeRemoteReservationStop` are not repeated.
 
-Everything else is a push of state, a read, or a record of something that already happened, which
-Hubject deduplicates on the session id.
-
-Rejections are never retried except for the transient codes — `001`, `002`, `009`, `021`, `310`,
-`320`. Repeating an identical request gets an identical decision.
-
-Backoff doubles, is capped, and is jittered by default: without jitter every client that lost the
-same Hubject instance retries in lockstep and knocks it over again on recovery.
+The wait doubles, is capped and is jittered.
 
 ## Pushing a fleet safely
 
@@ -106,5 +108,5 @@ let plan = PushPlanner::plan(&previous_snapshot, &current_fleet);
 client.push_evse_data_plan(plan, "ABC Technologies").await?;
 ```
 
-See [Delta sync](@/docs/layers/sync.md). `push_evse_data_full_load` exists, logs a warning when
-pointed at production, and says in its name what it does.
+See [the CPO side of delta sync](@/docs/layers/sync.md). `push_evse_data_full_load` replaces everything Hubject
+holds for the operator, and logs a warning when pointed at production.

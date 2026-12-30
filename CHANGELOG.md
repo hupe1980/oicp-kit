@@ -6,6 +6,68 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0]
+
+The client connects to Hubject, and a local copy of EVSE data survives every failed pull.
+
+### Upgrade from 0.2
+
+**Upgrade if you use `client`: 0.2.0 trusts no certificate authority, so no HTTPS call succeeds.**
+
+| 0.2 | 0.3 |
+|---|---|
+| `Planner::new(PlannerConfig::new(id, geo))` | `Planner::new(id, geo)`; the intervals are public fields |
+| `plan` / `begin`, crawl, `sync::apply`, `commit`, `save` | `EmpClient::sync_evse_data`, or `Planner::begin` → `EvsePull::apply` → `finish` |
+| `ApplyOutcome` | `SyncReport` |
+| `EvseRepository` (sync, one record at a time) | async, one batch per page: `state`, `set_state`, `is_empty`, `evse_ids`, `apply` |
+| `RepositoryError` | your own error type; `FileRepositoryError` for the file |
+| `Page::next_page`, `Page::is_error`, `Page::map` | `Page::after`, `Page::failure`, `Page::try_map` / `filter_map` |
+| `RetryPolicy::should_retry` | `RetryPolicy::delay` |
+| `OicpError::Http { status, url, body }` | has `retry_after`; match with `..` |
+| `oicp pull --rebaseline --page-size` | `--full`; pages always have the maximum size |
+
+A snapshot written by 0.2 is refused; delete it and pull again.
+
+### Added
+
+- `trusted_ca_pem` on both client builders and `oicp pull --ca`: Hubject's servers use Hubject's own
+  certificate authority. When set, nothing else is trusted.
+- `EmpClient::sync_evse_data` plans, crawls, applies and commits a pull in one call.
+- `Planner::baseline_interval`: everything is pulled again every seven days.
+- `SyncReport` names records that did not decode, records kept for lack of proof, and pages that
+  contradict themselves.
+- `OicpError::Connect`: no connection was made, so nothing was sent.
+- `ClientConfig::max_response_bytes`, 64 MiB by default.
+- `oicp pull --environment`.
+- `SECURITY.md`, and a CycloneDX SBOM with each release.
+
+### Changed (breaking)
+
+- A full pull no longer empties the copy first. It removes records only when it has finished and
+  accounted for every record.
+- `Retry-After` is honoured up to a minute. A call that never reached the server is retried for every
+  operation; a refused certificate is not retried.
+- Redirects are not followed.
+- `MockHubject` reports charging points dropped by a `fullLoad` as deleted, and answers a delta with
+  filters with `400`.
+- `CdrCheck::with_known_products([])` means that no product is published, rather than no check.
+
+### Fixed
+
+- The client can verify a server certificate. 0.2.0 failed every HTTPS call with `UnknownIssuer`.
+- A full pull that failed halfway left a fragment that later deltas built on.
+- An error answer in the shape of a page was read as an empty result.
+- `LastCall` is refused locally with every filter that Hubject refuses it with, not only three.
+- The server routers answer malformed bodies, and bodies without a content type, with an OICP message
+  instead of a plain-text `4xx`.
+- `FileEvseRepository` reports a file it cannot read instead of starting empty, and its snapshot
+  reaches the disk before it replaces the previous one.
+
+### Security
+
+- `Cargo.lock` is updated past RUSTSEC-2026-0649, -0650 and -0659 (`serde_json`).
+- The server routers no longer log the content of a request that does not decode.
+
 ## [0.2.0]
 
 Identifiers now agree with ocpi-kit and emob at the roaming layer, and say why they refuse.
@@ -76,6 +138,7 @@ First release: OICP 2.3 for both roles (CPO and EMP) and both directions.
   full pull); end-to-end runs through `MockHubject` over a socket; snapshots; fuzz targets;
   `cargo deny`; MSRV 1.88; README examples as doctests.
 
-[Unreleased]: https://github.com/hupe1980/oicp-kit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hupe1980/oicp-kit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hupe1980/oicp-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/oicp-kit/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hupe1980/oicp-kit/releases/tag/v0.1.0

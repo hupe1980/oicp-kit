@@ -1,7 +1,7 @@
 +++
-title = "OICP in brief"
+title = "What is OICP? OICP in brief"
 weight = 10
-description = "The hub-and-spoke shape, the two directions, per-service versioning, and what OICP does not have."
+description = "What OICP is and how it differs from OCPI: Hubject as the hub, both parties as servers, certificates instead of tokens, and versions per service."
 +++
 
 OICP is Hubject's roaming protocol. If you know OCPI, the differences that matter are structural,

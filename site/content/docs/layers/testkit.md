@@ -1,7 +1,7 @@
 +++
-title = "Testkit"
+title = "Hubject simulator for tests"
 weight = 60
-description = "A brokering system in a process, validated samples, and the onboarding scenarios."
+description = "MockHubject simulates the Hubject brokering system offline: test OICP authorizations, CDRs, delta pulls and onboarding scenarios without a contract."
 +++
 
 Going live on OICP means signing a contract with Hubject, having certificates issued by their CA,
@@ -51,6 +51,12 @@ with `400 Session is invalid` and a message naming the rule:
   contract and the other a bare RFID UID, because Hubject can resolve one to the other and this
   broker cannot. A simulator stricter than the thing it simulates sends you chasing bugs that are
   not there.
+
+### Delta pulls
+
+A pull with `LastCall` returns what changed since, with a tombstone for every charging point that
+was deleted or dropped by a `fullLoad`. Over HTTP, `LastCall` combined with a filter is answered
+with `400`, as Hubject does.
 
 ### Scripting an EMP
 

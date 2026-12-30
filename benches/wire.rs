@@ -12,8 +12,11 @@
 #![allow(missing_docs)]
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use futures_util::FutureExt as _;
 use oicp_kit::emp::{EvseDataResponse, PullEvseDataRecord};
+use oicp_kit::sync::{InMemoryEvseRepository, Planner};
 use oicp_kit::testkit::samples;
+use oicp_kit::types::GeoCoordinatesFormat;
 use oicp_kit::types::{EvseId, Validate};
 
 fn page_json(records: u32) -> String {
@@ -94,6 +97,13 @@ fn pages(c: &mut Criterion) {
         b.iter(|| serde_json::from_str::<EvseDataResponse>(std::hint::black_box(&json)).unwrap());
     });
 
+    // What the client pays per answer to notice a refusal sent as `HTTP 200`.
+    group.bench_function("probe_page_of_2000_for_a_refusal", |b| {
+        b.iter(|| {
+            core::str::from_utf8(std::hint::black_box(json.as_bytes())).unwrap().contains(r#""Result""#)
+        });
+    });
+
     group.bench_function("decode_and_validate_page_of_2000", |b| {
         b.iter(|| {
             let page: EvseDataResponse = serde_json::from_str(std::hint::black_box(&json)).unwrap();
@@ -106,10 +116,14 @@ fn pages(c: &mut Criterion) {
 
     // Applying a page to an EMP's copy — the other half of a crawl's cost.
     let page: EvseDataResponse = serde_json::from_str(&json).unwrap();
+    let planner = Planner::new("DE-DCB".parse().unwrap(), GeoCoordinatesFormat::Google);
     group.bench_function("apply_page_of_2000_to_repository", |b| {
         b.iter_batched(
-            || (oicp_kit::sync::InMemoryEvseRepository::new(), page.content.clone()),
-            |(mut repository, records)| oicp_kit::sync::apply(&mut repository, records).unwrap(),
+            || (InMemoryEvseRepository::new(), planner.begin_baseline(), page.clone()),
+            |(mut repository, mut pull, page)| {
+                pull.apply_records(&mut repository, page).now_or_never().unwrap().unwrap();
+                repository
+            },
             BatchSize::SmallInput,
         );
     });

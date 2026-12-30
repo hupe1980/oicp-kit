@@ -14,7 +14,7 @@
 //! | [`cpo`] | `cpo` | the CPO half of the OICP 2.3 wire model |
 //! | [`emp`] | `emp` | the EMP half of the OICP 2.3 wire model |
 //! | [`transport`] | `transport` | the endpoint table, page envelope and error mapping |
-//! | [`client`] | `client` | an async client with mutual TLS, paginated crawls and delta pulls |
+//! | [`client`] | `client` | an async client with mutual TLS, EVSE data sync and paginated crawls |
 //! | [`server`] | `server` | an `axum` router per role — the Hubject-facing half |
 //! | [`sync`] | `sync` | the `LastCall` delta engine, and the minimal-push planner |
 //! | [`eichrecht`] | `eichrecht` | typed calibration-law data, and CDR pre-flight |

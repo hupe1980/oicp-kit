@@ -112,8 +112,7 @@ fn no_floats(root: &Path) -> Check {
         }
         let source = std::fs::read_to_string(&path).unwrap_or_default();
         for (number, line) in source.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
-            if code.contains("f32") || code.contains("f64") {
+            if uses_a_float(line) {
                 let _ = writeln!(offenders, "  {relative}:{}: {}", number + 1, line.trim());
             }
         }
@@ -127,6 +126,11 @@ fn no_floats(root: &Path) -> Check {
              represent 0.10. Use `types::Number`.\n{offenders}"
         )))
     }
+}
+
+fn uses_a_float(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or("");
+    code.contains("f32") || code.contains("f64")
 }
 
 fn rust_files(directory: &Path) -> Vec<PathBuf> {
@@ -162,10 +166,8 @@ fn endpoints(root: &Path) -> Check {
         };
         for line in yaml.lines() {
             // Paths are the two-space-indented keys that start with a slash.
-            if let Some(rest) = line.strip_prefix("  /") {
-                if let Some(path) = rest.strip_suffix(':') {
-                    declared.push(format!("/{path}"));
-                }
+            if let Some(path) = line.strip_prefix("  /").and_then(|rest| rest.strip_suffix(':')) {
+                declared.push(format!("/{path}"));
             }
         }
     }
@@ -487,7 +489,6 @@ fn to_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("a sample always encodes")
 }
 
-/// Runs `git` and returns its trimmed standard output, or `None` if it could not run.
 // --- fetch specs ----------------------------------------------------------------------------
 
 /// Clones each Hubject repository at its pin, or moves an existing checkout to it, so `endpoints`,
@@ -509,6 +510,7 @@ fn fetch_specs(root: &Path) -> Check {
     Ok(format!("fetch-specs: {} repositories at their pinned commits", SPEC_PINS.len()))
 }
 
+/// Runs `git` and returns its trimmed standard output, or `None` if it could not run.
 fn git(args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("git").args(args).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -519,11 +521,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn word_matching_does_not_fire_on_identifiers_that_merely_contain_the_needle() {
-        assert!(contains_word("let x: f64 = 1.0;", "f64"));
-        assert!(contains_word("(f64)", "f64"));
-        assert!(!contains_word("visit_f64", "f64"));
-        assert!(!contains_word("my_f64_thing", "f64"));
-        assert!(!contains_word("Inf64", "f64"));
+    fn a_float_is_seen_as_a_type_and_as_a_call_but_not_in_a_comment() {
+        assert!(uses_a_float("let x: f64 = 1.0;"));
+        assert!(uses_a_float("serializer.serialize_f64(value)"));
+        assert!(uses_a_float("base.mul_f32(1.5)"));
+        assert!(!uses_a_float("let x = 1; // not an f64"));
     }
 }

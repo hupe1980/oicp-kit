@@ -10,15 +10,17 @@ use crate::transport::{OicpError, Operation};
 ///
 /// Retrying an OICP call is not always safe, and the difference is not the HTTP status:
 ///
-/// * A **transport failure** may mean the request never arrived, or that it arrived and the answer
-///   was lost. For an `AuthorizeRemoteStart` the second case means retrying could start a second
-///   charging session. So retries are allowed only where the operation is idempotent, or where
-///   Hubject's own session handling makes a duplicate harmless.
+/// * When **no connection was made**, nothing was sent, and every operation may be repeated.
+/// * A **transport failure** may mean that the request arrived and only the answer was lost. For an
+///   `AuthorizeRemoteStart`, repeating could start a second charging session, so only operations
+///   whose repetition is harmless are retried.
+/// * A **rate limit** (`429`) or an outage may carry `Retry-After`; it is honoured up to a minute.
+///   A longer one fails the call, which carries the value.
 /// * A **rejection** (`HTTP 200`, `Result: false`) is a decision, and repeating an identical
 ///   request gets an identical decision — except for the handful of transient codes that
 ///   [`Code::is_retryable`](crate::types::Code::is_retryable) names.
 ///
-/// [`RetryPolicy::should_retry`] takes the operation as well as the error, so it can apply both.
+/// [`RetryPolicy::delay`] takes the operation as well as the error, so it can apply all of them.
 ///
 /// ```
 /// # use oicp_kit::client::RetryPolicy;
@@ -27,10 +29,10 @@ use crate::transport::{OicpError, Operation};
 /// let lost = OicpError::transport("connection reset");
 ///
 /// // A push is idempotent: send it again.
-/// assert!(policy.should_retry(Operation::PushEvseData, &lost, 0).is_some());
+/// assert!(policy.delay(Operation::PushEvseData, &lost, 0).is_some());
 ///
 /// // A remote start is not: a second one could start a second session.
-/// assert!(policy.should_retry(Operation::AuthorizeRemoteStart, &lost, 0).is_none());
+/// assert!(policy.delay(Operation::AuthorizeRemoteStart, &lost, 0).is_none());
 /// ```
 #[derive(Clone, Debug)]
 pub struct RetryPolicy {
@@ -90,18 +92,24 @@ impl RetryPolicy {
         self
     }
 
-    /// How long to wait before attempt `attempt + 1`, or `None` to give up.
+    /// How long to wait before trying again, or `None` to give up.
     ///
     /// `attempt` counts from zero for the first failure.
     #[must_use]
-    pub fn should_retry(&self, operation: Operation, error: &OicpError, attempt: u32) -> Option<Duration> {
-        if attempt >= self.max_retries || !error.is_retryable() {
+    pub fn delay(&self, operation: Operation, error: &OicpError, attempt: u32) -> Option<Duration> {
+        let nothing_was_sent = matches!(error, OicpError::Connect { .. });
+        if attempt >= self.max_retries
+            || !error.is_retryable()
+            || !(nothing_was_sent || self.retry_non_idempotent || is_idempotent(operation))
+        {
             return None;
         }
-        if !self.retry_non_idempotent && !is_idempotent(operation) {
-            return None;
+        let backoff = self.jittered_backoff(attempt, random_permille());
+        match error {
+            OicpError::Http { retry_after: Some(asked), .. } if *asked > MAX_RETRY_AFTER => None,
+            OicpError::Http { retry_after: Some(asked), .. } => Some(backoff.max(*asked)),
+            _ => Some(backoff),
         }
-        Some(self.backoff(attempt))
     }
 
     /// The backoff for `attempt`, doubling and capped, before jitter.
@@ -133,12 +141,15 @@ impl RetryPolicy {
     }
 }
 
+/// The longest `Retry-After` worth sleeping through inside a call.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// A position in `0..=1000` for the next retry's jitter.
 ///
 /// `RandomState` seeds itself from the operating system, so this needs no random-number crate:
 /// jitter exists to stop a fleet of clients retrying in lockstep, and any well-spread value does
 /// that. Nothing here is a secret.
-pub(crate) fn random_permille() -> u32 {
+fn random_permille() -> u32 {
     use std::hash::{BuildHasher as _, RandomState};
     u32::try_from(RandomState::new().hash_one(0_u8) % 1001).unwrap_or(500)
 }
@@ -171,9 +182,9 @@ mod tests {
         let policy = RetryPolicy::default();
         let lost = OicpError::transport("connection reset");
 
-        assert!(policy.should_retry(Operation::PushEvseData, &lost, 0).is_some());
-        assert!(policy.should_retry(Operation::ChargeDetailRecord, &lost, 0).is_some());
-        assert!(policy.should_retry(Operation::PullEvseData, &lost, 0).is_some());
+        assert!(policy.delay(Operation::PushEvseData, &lost, 0).is_some());
+        assert!(policy.delay(Operation::ChargeDetailRecord, &lost, 0).is_some());
+        assert!(policy.delay(Operation::PullEvseData, &lost, 0).is_some());
 
         // Four operations change the state of a charging point.
         for op in [
@@ -182,7 +193,7 @@ mod tests {
             Operation::AuthorizeRemoteReservationStart,
             Operation::AuthorizeRemoteReservationStop,
         ] {
-            assert!(policy.should_retry(op, &lost, 0).is_none(), "{op:?} must not be retried by default");
+            assert!(policy.delay(op, &lost, 0).is_none(), "{op:?} must not be retried by default");
         }
     }
 
@@ -190,20 +201,20 @@ mod tests {
     fn a_decision_is_never_retried_however_the_transport_went() {
         let policy = RetryPolicy::default();
         let refused = OicpError::rejected(Acknowledgement::failure(Code::NoValidContract));
-        assert!(policy.should_retry(Operation::AuthorizeStart, &refused, 0).is_none());
+        assert!(policy.delay(Operation::AuthorizeStart, &refused, 0).is_none());
 
         // …but a transient code is.
         let unavailable = OicpError::rejected(Acknowledgement::failure(Code::ServiceNotAvailable));
-        assert!(policy.should_retry(Operation::AuthorizeStart, &unavailable, 0).is_some());
+        assert!(policy.delay(Operation::AuthorizeStart, &unavailable, 0).is_some());
     }
 
     #[test]
     fn retries_stop_at_the_limit() {
         let policy = RetryPolicy::default().with_max_retries(2);
         let lost = OicpError::transport("reset");
-        assert!(policy.should_retry(Operation::PushEvseData, &lost, 0).is_some());
-        assert!(policy.should_retry(Operation::PushEvseData, &lost, 1).is_some());
-        assert!(policy.should_retry(Operation::PushEvseData, &lost, 2).is_none());
+        assert!(policy.delay(Operation::PushEvseData, &lost, 0).is_some());
+        assert!(policy.delay(Operation::PushEvseData, &lost, 1).is_some());
+        assert!(policy.delay(Operation::PushEvseData, &lost, 2).is_none());
     }
 
     #[test]
@@ -259,12 +270,12 @@ mod tests {
     fn non_idempotent_retries_can_be_opted_into() {
         let policy = RetryPolicy::default().allowing_non_idempotent();
         let lost = OicpError::transport("reset");
-        assert!(policy.should_retry(Operation::AuthorizeRemoteStart, &lost, 0).is_some());
+        assert!(policy.delay(Operation::AuthorizeRemoteStart, &lost, 0).is_some());
     }
 
     #[test]
     fn the_none_policy_never_retries() {
         let policy = RetryPolicy::none();
-        assert!(policy.should_retry(Operation::PushEvseData, &OicpError::transport("x"), 0).is_none());
+        assert!(policy.delay(Operation::PushEvseData, &OicpError::transport("x"), 0).is_none());
     }
 }

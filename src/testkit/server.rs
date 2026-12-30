@@ -17,7 +17,7 @@ use crate::cpo::{
 };
 use crate::emp::{PullEvseDataRequest, PullEvseStatusByIdRequest, PullEvseStatusRequest};
 use crate::transport::{Operation, PageQuery};
-use crate::types::{Acknowledgement, Code};
+use crate::types::{Acknowledgement, Code, Validate};
 
 /// A [`MockHubject`] served over HTTP at the paths OICP defines.
 ///
@@ -169,8 +169,9 @@ fn router(hubject: MockHubject) -> axum::Router {
                 |State(h): State<MockHubject>,
                  Query(query): Query<PageQuery>,
                  Json(body): Json<serde_json::Value>| async move {
-                    match decode::<PullEvseDataRequest>(body) {
-                        Err(refusal) => json(&refusal),
+                    match decode::<PullEvseDataRequest>(body).and_then(conformant) {
+                        // The real broker answers a delta with filters this way, too.
+                        Err(refusal) => (axum::http::StatusCode::BAD_REQUEST, Json(refusal)).into_response(),
                         Ok(request) => json(&h.pull_evse_data(&request, query)),
                     }
                 },
@@ -231,6 +232,13 @@ fn router(hubject: MockHubject) -> axum::Router {
 fn decode<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, Acknowledgement> {
     serde_path_to_error::deserialize(body)
         .map_err(|e| Acknowledgement::failure_with(Code::DataError, format!("{} at {}", e.inner(), e.path())))
+}
+
+fn conformant<T: Validate>(request: T) -> Result<T, Acknowledgement> {
+    match request.validate() {
+        Ok(()) => Ok(request),
+        Err(violations) => Err(Acknowledgement::failure_with(Code::DataError, violations.to_string())),
+    }
 }
 
 fn acknowledge(outcome: Result<Result<Acknowledgement, Acknowledgement>, Acknowledgement>) -> Response {

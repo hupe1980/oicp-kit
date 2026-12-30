@@ -6,14 +6,21 @@
 //! crawl follows `last` to the end. None of that can be tested in-process, and all of it is what
 //! breaks first against the real brokering system.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use futures_util::StreamExt as _;
 use oicp_kit::client::ClientConfig;
 use oicp_kit::client::{CpoClient, CrawlError, EmpClient, RetryPolicy};
-use oicp_kit::cpo::{ChargingNotification, EvseStatus, OperatorEvseStatus, PushEvseStatusRequest};
+use oicp_kit::cpo::{
+    AuthorizeRemoteStartRequest, ChargingNotification, EvseStatus, OperatorEvseStatus, PushEvseStatusRequest,
+};
 use oicp_kit::emp::{PullEvseDataRequest, PullEvseStatusByIdRequest, PullEvseStatusRequest};
-use oicp_kit::testkit::{MockEmp, MockHubject, MockHubjectServer, samples};
-use oicp_kit::transport::{OicpError, PageQuery};
+use oicp_kit::testkit::{MockEmp, MockHubject, MockHubjectServer, page_of, samples};
+use oicp_kit::transport::{HubjectEnv, OicpError, PageQuery};
 use oicp_kit::types::{ActionType, Code, Extensions, GeoCoordinatesFormat, Text, Validate};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// A broker with `fleet` charging points, behind a socket.
 async fn served(fleet: u32) -> MockHubjectServer {
@@ -129,7 +136,7 @@ async fn a_malformed_body_comes_back_as_an_http_error_with_the_reason() {
         .await
         .expect_err("the broker refuses it");
 
-    let OicpError::Http { status, url: called, body } = &error else {
+    let OicpError::Http { status, url: called, body, .. } = &error else {
         panic!("expected an HTTP error: {error}")
     };
     assert_eq!(*status, 400);
@@ -294,7 +301,135 @@ async fn a_retry_policy_of_none_does_not_slow_a_failure_down() {
     let error =
         client.pull_evse_data_page(&request, PageQuery::new()).await.expect_err("nothing is listening");
 
-    assert!(matches!(error, OicpError::Transport { .. }));
+    assert!(matches!(error, OicpError::Connect { retryable: true, .. }));
     assert!(error.is_retryable(), "a lost connection is worth another try — the policy just said no");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// Answers one connection after the other with `answers`; an empty one hangs up after reading.
+/// Returns the base URL and how many requests arrived.
+async fn scripted(answers: Vec<String>) -> (HubjectEnv, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let environment = HubjectEnv::Custom(format!("http://{}/api/oicp", listener.local_addr().unwrap()));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    tokio::spawn(async move {
+        for answer in answers {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 16 * 1024];
+            let _ = socket.read(&mut request).await;
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = socket.write_all(answer.as_bytes()).await;
+        }
+    });
+    (environment, requests)
+}
+
+fn answer(status: &str, headers: &str, body: &str) -> String {
+    format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}", body.len())
+}
+
+fn quick_emp(environment: HubjectEnv) -> EmpClient {
+    let retry = RetryPolicy { initial_backoff: Duration::from_millis(1), ..RetryPolicy::default() };
+    EmpClient::builder()
+        .environment(environment)
+        .provider_id("DE-DCB".parse().unwrap())
+        .config(ClientConfig { retry, ..ClientConfig::default() })
+        .build()
+        .unwrap()
+}
+
+const ACCEPTED: &str = r#"{"Result":true,"StatusCode":{"Code":"000"}}"#;
+
+fn remote_start() -> AuthorizeRemoteStartRequest {
+    let mut broker = MockHubject::new();
+    broker.register_emp(MockEmp::permissive("DE-DCB".parse().unwrap()));
+    broker.push_evse_data(&samples::evse_data_record("DE*ABC*E1").into()).unwrap();
+    let (provider, evse) = ("DE-DCB".parse().unwrap(), "DE*ABC*E1".parse().unwrap());
+    broker.remote_start(&provider, &evse, &"DE-DCB-C12345678-X".parse().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_remote_start_whose_answer_was_lost_is_not_sent_again() {
+    let (environment, requests) = scripted(vec![String::new(), answer("200 OK", "", ACCEPTED)]).await;
+    let error = quick_emp(environment).authorize_remote_start(&remote_start()).await.unwrap_err();
+    assert!(matches!(error, OicpError::Transport { .. }), "{error:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "the session may be running already");
+}
+
+#[tokio::test]
+async fn a_remote_start_that_never_left_is_sent_once_the_server_is_back() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let environment = HubjectEnv::Custom(format!("http://{address}/api/oicp"));
+    let retry = RetryPolicy { initial_backoff: Duration::from_millis(300), ..RetryPolicy::default() };
+    let client = EmpClient::builder()
+        .environment(environment)
+        .provider_id("DE-DCB".parse().unwrap())
+        .config(ClientConfig { retry, ..ClientConfig::default() })
+        .build()
+        .unwrap();
+
+    let server = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; 16 * 1024];
+        let _ = socket.read(&mut request).await;
+        socket.write_all(answer("200 OK", "", ACCEPTED).as_bytes()).await.unwrap();
+    });
+    assert!(client.authorize_remote_start(&remote_start()).await.unwrap().is_success());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_retry_waits_as_long_as_the_server_asks_and_gives_up_when_that_is_too_long() {
+    let request = PullEvseDataRequest::full("DE-DCB".parse().unwrap(), GeoCoordinatesFormat::Google);
+    let page = serde_json::to_string(&page_of(vec![samples::pull_evse_data_record("DE*ABC*E1")])).unwrap();
+
+    let busy = answer("429 Too Many Requests", "retry-after: 1\r\n", "");
+    let (environment, requests) = scripted(vec![busy, answer("200 OK", "", &page)]).await;
+    let started = std::time::Instant::now();
+    quick_emp(environment).pull_evse_data_page(&request, PageQuery::new()).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    let closed = answer("503 Service Unavailable", "retry-after: 3600\r\n", "");
+    let (environment, requests) = scripted(vec![closed]).await;
+    let error = quick_emp(environment).pull_evse_data_page(&request, PageQuery::new()).await.unwrap_err();
+    let OicpError::Http { status: 503, retry_after, .. } = error else { panic!("{error:?}") };
+    assert_eq!(retry_after, Some(Duration::from_secs(3600)), "the caller can schedule it");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_error_in_the_shape_of_a_page_is_an_error() {
+    let mut page = page_of(Vec::<oicp_kit::emp::PullEvseDataRecord>::new());
+    page.status_code = Some(Code::DataError.into());
+    let page = serde_json::to_string(&page).unwrap();
+    let (environment, _) = scripted(vec![answer("200 OK", "", &page)]).await;
+    let request = PullEvseDataRequest::full("DE-DCB".parse().unwrap(), GeoCoordinatesFormat::Google);
+    let error = quick_emp(environment).pull_evse_data_page(&request, PageQuery::new()).await.unwrap_err();
+    assert_eq!(error.code(), Some(&Code::DataError));
+}
+
+#[tokio::test]
+async fn the_broker_refuses_a_delta_with_a_filter_as_hubject_does() {
+    let server = served(1).await;
+    let mut request = PullEvseDataRequest::delta(
+        "DE-DCB".parse().unwrap(),
+        GeoCoordinatesFormat::Google,
+        "2026-12-30T00:00:00Z".parse().unwrap(),
+    );
+    request.is_open_24_hours = Some(true);
+    let client = EmpClient::builder()
+        .environment(server.environment())
+        .provider_id("DE-DCB".parse().unwrap())
+        .config(ClientConfig { validate_requests: false, ..ClientConfig::default() })
+        .build()
+        .unwrap();
+    let error = client.pull_evse_data_page(&request, PageQuery::new()).await.unwrap_err();
+    assert!(matches!(error, OicpError::Http { status: 400, .. }), "{error:?}");
+    server.stop().await;
 }

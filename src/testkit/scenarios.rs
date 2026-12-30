@@ -23,7 +23,7 @@ use crate::cpo::{
     AuthorizationStatus, ChargingNotification, EvseStatus, OperatorEvseStatus, PushEvseStatusRequest,
 };
 use crate::emp::PullEvseDataRequest;
-use crate::sync::{self, EvseRepository, InMemoryEvseRepository, Planner, PlannerConfig};
+use crate::sync::{InMemoryEvseRepository, Planner, PullKind};
 use crate::transport::PageQuery;
 use crate::types::{
     ActionType, Code, Extensions, GeoCoordinatesFormat, Identification, RfidMifareFamilyIdentification, Text,
@@ -365,39 +365,39 @@ pub fn a_delta_crawl_converges_on_the_full_picture() -> ScenarioResult {
                     .map_err(|_| "push refused")?;
             }
 
-            let planner = Planner::new(PlannerConfig::new(
-                "DE-DCB".parse().expect("valid"),
-                GeoCoordinatesFormat::Google,
-            ));
-            let mut repository = InMemoryEvseRepository::new();
+            let planner = Planner::new("DE-DCB".parse().expect("valid"), GeoCoordinatesFormat::Google);
+            let mut copy = InMemoryEvseRepository::new();
+            let first = synchronise(&hubject, &planner, &mut copy)?;
+            check(matches!(first, PullKind::Full(_)), "the first pull must be a full one")?;
+            check(copy.len() == 3, "the full pull did not populate the copy")?;
 
-            // First crawl: a full pull.
-            let (plan, watermark) = planner.plan(&repository).map_err(|_| "planning failed")?;
-            check(plan.replaces_everything(), "the first pull must be a full one")?;
-            let page = hubject.pull_evse_data(plan.request(), PageQuery::new());
-            sync::apply(&mut repository, page.content).map_err(|_| "apply failed")?;
-            planner.commit(&mut repository, watermark).map_err(|_| "commit failed")?;
-            check(repository.len().unwrap_or(0) == 3, "the full pull did not populate the copy")?;
-
-            // The CPO withdraws one and adds one.
             hubject
                 .push_evse_data(&samples::evse_data_record("DE*ABC*E9").into())
                 .map_err(|_| "push refused")?;
-
-            // Second crawl: the planner chooses a delta, and it carries no filters.
-            let (plan, watermark) = planner.plan(&repository).map_err(|_| "planning failed")?;
-            check(!plan.replaces_everything(), "the second pull should have been a delta")?;
-            check(
-                plan.request().conflicting_filters().is_empty(),
-                "a delta must not carry the geographic filters",
-            )?;
-            let page = hubject.pull_evse_data(plan.request(), PageQuery::new());
-            sync::apply(&mut repository, page.content).map_err(|_| "apply failed")?;
-            planner.commit(&mut repository, watermark).map_err(|_| "commit failed")?;
-
-            check(repository.len().unwrap_or(0) == 4, "the delta did not bring the new record in")
+            let second = synchronise(&hubject, &planner, &mut copy)?;
+            check(matches!(second, PullKind::Delta { .. }), "the second pull should have been a delta")?;
+            check(copy.len() == 4, "the delta did not bring the new record in")
         },
     )
+}
+
+/// One pull against the broker. Everything it awaits is in memory, so it is ready at once.
+fn synchronise(
+    hubject: &MockHubject,
+    planner: &Planner,
+    copy: &mut InMemoryEvseRepository,
+) -> Result<PullKind, String> {
+    use futures_util::FutureExt as _;
+    async {
+        let mut pull = planner.begin(copy).await.unwrap_or_else(|never| match never {});
+        while let Some(page) = pull.next_page() {
+            let page = hubject.pull_evse_data(pull.request(), PageQuery::at(page, PageQuery::MAX_SIZE));
+            pull.apply_records(copy, page).await.map_err(|e| e.to_string())?;
+        }
+        Ok(pull.finish(copy).await.map_err(|e| e.to_string())?.kind)
+    }
+    .now_or_never()
+    .expect("an in-memory pull never waits")
 }
 
 /// The CPO never needs the destructive action for routine work.

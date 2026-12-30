@@ -1,7 +1,7 @@
 //! `oicp` — a command line tool for the things you do while integrating.
 
 use std::fmt::Write as _;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -110,21 +110,24 @@ enum Command {
         /// The EMP doing the pulling.
         #[arg(long)]
         provider: String,
-        /// The base URL. Use `oicp serve-mock` to try it without onboarding.
-        #[arg(long)]
-        url: String,
+        /// Which Hubject environment to pull from.
+        #[arg(long, value_enum, default_value_t = Environment::Qa)]
+        environment: Environment,
+        /// Another base URL, such as the one `oicp serve-mock` prints.
+        #[arg(long, conflicts_with = "environment")]
+        url: Option<String>,
         /// The snapshot file to keep the copy in.
         #[arg(long, default_value = "evse-snapshot.json")]
         snapshot: String,
         /// The client certificate and key, in one PEM file. Required against a real Hubject.
         #[arg(long)]
         identity: Option<String>,
-        /// Records per page.
-        #[arg(long, default_value_t = 2000)]
-        page_size: u32,
-        /// Ignore the watermark and pull everything.
+        /// The certificate authority Hubject's servers are signed by, as PEM. Hubject uses its own.
         #[arg(long)]
-        rebaseline: bool,
+        ca: Option<String>,
+        /// Pull everything, even when a delta would do.
+        #[arg(long)]
+        full: bool,
     },
 }
 
@@ -212,8 +215,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Open { file, at } => opening(file.as_deref(), at.as_deref()),
         Command::Schema { out } => schema(out.as_deref()),
         Command::ServeMock { bind, fleet, provider } => serve_mock(&bind, fleet, &provider),
-        Command::Pull { provider, url, snapshot, identity, page_size, rebaseline } => {
-            pull(&provider, &url, &snapshot, identity.as_deref(), page_size, rebaseline)
+        Command::Pull { provider, environment, url, snapshot, identity, ca, full } => {
+            let environment = url.map_or_else(|| environment.into(), HubjectEnv::Custom);
+            pull(&provider, environment, &snapshot, identity.as_deref(), ca.as_deref(), full)
         }
     }
 }
@@ -583,14 +587,14 @@ fn serve_mock(bind: &str, fleet: u32, provider: &str) -> Result<(), String> {
 
 fn pull(
     provider: &str,
-    url: &str,
+    environment: HubjectEnv,
     snapshot: &str,
     identity: Option<&str>,
-    page_size: u32,
-    rebaseline: bool,
+    ca: Option<&str>,
+    full: bool,
 ) -> Result<(), String> {
     use oicp_kit::client::{ClientIdentity, EmpClient};
-    use oicp_kit::sync::{self, EvseRepository, FileEvseRepository, Planner, PlannerConfig};
+    use oicp_kit::sync::{FileEvseRepository, Planner};
     use oicp_kit::transport::PageQuery;
     use oicp_kit::types::GeoCoordinatesFormat;
 
@@ -598,67 +602,63 @@ fn pull(
         provider.parse().map_err(|e| format!("{provider:?} is not a ProviderID: {e}"))?;
     let mut repository = FileEvseRepository::open(snapshot).map_err(|e| e.to_string())?;
 
-    let mut builder =
-        EmpClient::builder().environment(HubjectEnv::Custom(url.to_owned())).provider_id(provider_id.clone());
-    if let Some(path) = identity {
-        builder = builder.identity(ClientIdentity::from_pem_file(path).map_err(|e| e.to_string())?);
-    } else if !url.starts_with("http://") {
-        return Err("a real Hubject endpoint needs --identity: OICP authenticates with a client \
-                    certificate, and there is no token to fall back on"
-            .into());
+    let encrypted = !environment.base_url().starts_with("http://");
+    let mut builder = EmpClient::builder().environment(environment).provider_id(provider_id.clone());
+    match identity {
+        Some(path) => {
+            builder = builder.identity(ClientIdentity::from_pem_file(path).map_err(|e| e.to_string())?);
+        }
+        None if encrypted => {
+            return Err("Hubject needs --identity: it authenticates you by a client certificate".into());
+        }
+        None => {}
+    }
+    if let Some(path) = ca {
+        builder = builder.trusted_ca_pem(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?);
     }
     let client = builder.build().map_err(|e| e.to_string())?;
     if let Some(warning) = client.identity_warning() {
         eprintln!("warning: {warning}");
     }
 
-    let mut config = PlannerConfig::new(provider_id, GeoCoordinatesFormat::Google);
-    if rebaseline {
-        config = config.rebaseline();
-    }
-    let planner = Planner::new(config);
-
+    let planner = Planner::new(provider_id, GeoCoordinatesFormat::Google);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("could not start a runtime: {e}"))?;
     runtime.block_on(async {
-        let (plan, watermark) = planner.plan(&repository).map_err(|e| e.to_string())?;
-        match &plan {
-            oicp_kit::sync::Plan::Full { reason, .. } => println!("full pull — {reason}"),
-            oicp_kit::sync::Plan::Delta { since, .. } => println!("delta pull — changes since {since}"),
-        }
-        if plan.replaces_everything() {
-            // A full pull *is* the whole world; anything not in it has been withdrawn.
-            repository.clear().map_err(|e| e.to_string())?;
-        }
+        let mut pull = if full {
+            planner.begin_baseline()
+        } else {
+            planner.begin(&repository).await.map_err(|e| e.to_string())?
+        };
+        println!("{}", pull.kind());
 
-        let mut outcome = oicp_kit::sync::ApplyOutcome::default();
-        let mut query = Some(PageQuery::with_size(page_size));
-        while let Some(current) = query {
+        while let Some(number) = pull.next_page() {
             let page = client
-                .pull_evse_data_page(plan.request(), current)
+                .pull_evse_data_page_raw(pull.request(), PageQuery::at(number, PageQuery::MAX_SIZE))
                 .await
-                .map_err(|e| format!("page {}: {e}", current.page))?;
-            print!("\r  page {} of {}", page.number + 1, page.total_pages.max(1));
-            std::io::stdout().flush().ok();
-
-            query = page.next_page().map(|n| PageQuery::at(n, current.size));
-            outcome.merge(sync::apply(&mut repository, page.content).map_err(|e| e.to_string())?);
+                .map_err(|e| format!("page {number}: {e}"))?;
+            eprintln!("  page {} of {}", number + 1, page.total_pages.max(1));
+            pull.apply(&mut repository, page).await.map_err(|e| e.to_string())?;
         }
-        println!();
+        let report = pull.finish(&mut repository).await.map_err(|e| e.to_string())?;
 
-        // Only now: a watermark advanced before the crawl finished loses the unapplied changes
-        // permanently, because the next delta starts after them.
-        planner.commit(&mut repository, watermark).map_err(|e| e.to_string())?;
-        repository.save().map_err(|e| e.to_string())?;
-
-        println!("  {} inserted, {} updated, {} deleted", outcome.inserted, outcome.updated, outcome.deleted);
-        if outcome.suggests_drift() {
-            println!(
-                "  note: {} update(s) and {} deletion(s) were for records this copy did not have, \
-                 which means it had drifted",
-                outcome.updated_unknown, outcome.deleted_unknown
-            );
+        let applied = report.applied;
+        println!(
+            "  {} inserted, {} updated, {} deleted",
+            applied.inserted,
+            applied.updated,
+            applied.deleted + report.removed
+        );
+        for skipped in &report.skipped {
+            let id = skipped.evse_id.as_ref().map_or("a record", EvseId::as_str);
+            println!("  skipped {id} on page {}: {}", skipped.page + 1, skipped.message);
         }
-        println!("  {} record(s) in {snapshot}", repository.len().map_err(|e| e.to_string())?);
+        if report.retained > 0 {
+            println!("  {} record(s) kept although the pull did not contain them", report.retained);
+        }
+        for inconsistency in &report.inconsistencies {
+            println!("  note: {inconsistency}");
+        }
+        println!("  {} record(s) in {snapshot}", repository.records().len());
         Ok(())
     })
 }

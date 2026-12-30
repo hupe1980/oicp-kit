@@ -1,13 +1,14 @@
 +++
 title = "Your first request"
 weight = 30
-description = "From a certificate to a push, and then to the half Hubject calls back."
+description = "Send a first OICP 2.3 request to Hubject from Rust: certificates, publishing a charging point, serving remote starts, and testing before onboarding."
 +++
 
 ## 1. The certificate
 
 OICP authenticates with mutual TLS. Hubject issues you a client certificate; put the certificate
-and its key in one PEM file.
+and its key in one PEM file. Hubject's servers use Hubject's own certificate authority, so save its
+CA certificate too.
 
 ```rust
 use oicp_kit::client::{ClientIdentity, CpoClient};
@@ -19,6 +20,7 @@ let client = CpoClient::builder()
     .environment(HubjectEnv::Qa)          // the default; `Prod` is opt-in
     .operator_id("DE*ABC".parse()?)
     .identity(identity)
+    .trusted_ca_pem(std::fs::read("hubject-ca.pem")?)
     .build()?;
 ```
 

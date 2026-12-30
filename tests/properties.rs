@@ -1,7 +1,8 @@
 //! Properties that must hold for every input, not just the ones anyone thought to write down.
 
 use oicp_kit::cpo::DeltaType;
-use oicp_kit::sync::{self, EvseRepository, InMemoryEvseRepository, PushPlanner};
+use oicp_kit::sync::{InMemoryEvseRepository, Planner, PushPlanner};
+use oicp_kit::testkit::page_of;
 use oicp_kit::testkit::samples;
 use oicp_kit::types::{EvcoId, EvseId, Number, OperatorId, ProviderId, SessionId, Uid, Validate};
 use proptest::prelude::*;
@@ -219,47 +220,48 @@ impl World {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// **The property the delta engine exists for.**
-    ///
-    /// Applying any sequence of deltas leaves the EMP's copy in the state a fresh full pull would
-    /// return. If this ever fails, an EMP's map of Europe has drifted from Hubject's, and nobody
-    /// finds out until a driver is sent to a charging point that no longer exists.
+    /// Applying any sequence of deltas leaves the copy a fresh full pull would leave.
     #[test]
     fn a_delta_sequence_converges_on_the_full_pull(changes in changes()) {
         let mut world = World::default();
-        let mut repository = InMemoryEvseRepository::new();
+        let deltas: Vec<_> = changes.iter().filter_map(|c| world.apply(c)).collect();
 
-        for change in &changes {
-            if let Some(record) = world.apply(change) {
-                sync::apply(&mut repository, [record]).expect("in-memory apply cannot fail");
-            }
+        let mut by_delta = InMemoryEvseRepository::new();
+        for record in deltas {
+            pull(&mut by_delta, vec![record]);
         }
+        let mut by_full_pull = InMemoryEvseRepository::new();
+        pull(&mut by_full_pull, world.full_pull());
 
-        let mut expected = InMemoryEvseRepository::new();
-        sync::apply(&mut expected, world.full_pull()).expect("in-memory apply cannot fail");
-
-        prop_assert_eq!(repository.keys(), expected.keys(), "the delta copy holds different charging points");
-        for record in expected.iter() {
-            let actual = repository.get(&record.evse_id).unwrap();
-            prop_assert_eq!(actual.as_ref(), Some(record), "a record differs after the deltas");
-        }
+        prop_assert_eq!(by_delta.iter().collect::<Vec<_>>(), by_full_pull.iter().collect::<Vec<_>>());
     }
 
-    /// Applying the same delta twice leaves the same state — so a retried page is harmless.
+    /// Applying the same page twice leaves the same copy, so a repeated pull is harmless.
     #[test]
-    fn applying_a_delta_twice_is_the_same_as_applying_it_once(changes in changes()) {
+    fn applying_a_page_twice_is_the_same_as_applying_it_once(changes in changes()) {
         let mut world = World::default();
         let records: Vec<_> = changes.iter().filter_map(|c| world.apply(c)).collect();
 
         let mut once = InMemoryEvseRepository::new();
-        sync::apply(&mut once, records.clone()).unwrap();
-
-        let mut twice = InMemoryEvseRepository::new();
-        sync::apply(&mut twice, records.clone()).unwrap();
-        sync::apply(&mut twice, records).unwrap();
-
-        prop_assert_eq!(once.keys(), twice.keys());
+        pull(&mut once, records.clone());
+        let mut twice = once.clone();
+        pull(&mut twice, records);
+        prop_assert_eq!(once, twice);
     }
+}
+
+/// Applies `records` as the only page of a pull that is never finished, so nothing is swept.
+fn pull(copy: &mut InMemoryEvseRepository, records: Vec<oicp_kit::emp::PullEvseDataRecord>) {
+    if records.is_empty() {
+        return;
+    }
+    let planner = Planner::new("DE-DCB".parse().unwrap(), oicp_kit::types::GeoCoordinatesFormat::Google);
+    let mut pull = planner.begin_baseline();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(pull.apply_records(copy, page_of(records)))
+        .expect("an in-memory copy cannot fail");
 }
 
 // --- the push planner -----------------------------------------------------------------------

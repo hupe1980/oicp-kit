@@ -40,7 +40,7 @@ mod mock;
 #[cfg(feature = "server")]
 mod server;
 
-pub use mock::{AuthorizationDecision, Event, MockEmp, MockHubject, MockSession};
+pub use mock::{AuthorizationDecision, Event, MockEmp, MockHubject, MockSession, page_of};
 
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "testkit", feature = "server"))))]

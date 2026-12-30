@@ -21,10 +21,14 @@ allow = [
     "MPL-2.0",
     "CDLA-Permissive-2.0",
 ]
+# Only the fuzz targets use it.
+exceptions = [{ crate = "libfuzzer-sys", allow = ["NCSA"] }]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The workspace refers to its own unpublished members by path.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

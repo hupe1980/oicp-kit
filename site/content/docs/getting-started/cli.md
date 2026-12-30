@@ -1,7 +1,7 @@
 +++
-title = "Command line"
+title = "oicp command line"
 weight = 40
-description = "The oicp binary: validate, id, cdr, open, endpoints, scenarios, errata, defects, schema, serve-mock, pull."
+description = "The oicp command validates OICP payloads and CDRs, explains EVSE and contract ids, lists endpoints, runs a local Hubject simulator and pulls EVSE data."
 +++
 
 ```console
@@ -143,22 +143,24 @@ local snapshot:
 
 ```console
 $ oicp pull --provider DE-DCB --url http://127.0.0.1:8080/api/oicp --snapshot ./snapshot.json
-full pull — nothing has been pulled yet
+full pull: nothing has been pulled yet
   page 1 of 1
   3 inserted, 0 updated, 0 deleted
   3 record(s) in ./snapshot.json
 
 $ oicp pull --provider DE-DCB --url http://127.0.0.1:8080/api/oicp --snapshot ./snapshot.json
-delta pull — changes since 2026-09-03T20:15:10.303811Z
+delta since 2026-09-03T20:15:10.303811Z
 ```
 
-The second run is a delta, because the first left a watermark. `--rebaseline` forces a full pull.
+The second run is a delta, because the first completed. `--full` pulls everything again.
 
-Every OICP endpoint hangs off `/api/oicp`, and a base URL without it answers `404` on every call —
-so the client's HTTP error names the URL it called and says as much.
+Against the real brokering system, name the environment, your certificate and Hubject's CA:
 
-Point `--url` at `https://service-qa.hubject.com/api/oicp` and add `--identity` once you have been
-onboarded, and the same command talks to the real brokering system.
+```console
+$ oicp pull --provider DE-DCB --environment qa --identity client.pem --ca hubject-ca.pem
+```
+
+Every OICP endpoint hangs off `/api/oicp`; the error for a `404` names the URL that was called.
 
 ## `oicp errata` — where do the documents disagree?
 

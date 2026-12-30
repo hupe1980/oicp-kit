@@ -14,8 +14,9 @@ use crate::emp::{
     PullEvsePricingRequest, PullEvseStatusByIdRequest, PullEvseStatusByOperatorIdRequest,
     PullEvseStatusRequest, PullPricingProductDataRequest, PushAuthenticationDataRequest,
 };
+use crate::sync::{EvseRepository, Planner, PullError, SyncReport};
 use crate::transport::{HubjectEnv, OicpError, Operation, PageQuery, PathId, Result};
-use crate::types::{Acknowledgement, ProviderId, Validate};
+use crate::types::{Acknowledgement, ProviderId, StatusCode, Validate};
 
 /// A record that could not be decoded, with enough context to find it.
 ///
@@ -58,68 +59,47 @@ pub enum CrawlError {
     },
 }
 
+/// Why [`EmpClient::sync_evse_data`] did not complete. The copy is intact; run it again.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError<E: core::error::Error + 'static> {
+    /// A page could not be fetched.
+    #[error("page {page} could not be fetched: {source}")]
+    Fetch {
+        /// Which page.
+        page: u32,
+        /// Why.
+        #[source]
+        source: OicpError,
+    },
+    /// A page could not be applied.
+    #[error(transparent)]
+    Apply(#[from] PullError<E>),
+}
+
 /// Decodes one page's records individually, and works out whether to ask for another.
-///
-/// This is the whole reason a page is fetched as [`RawValue`]s: decoding
-/// `Page<PullEvseDataRecord>` in one step makes a single malformed record fail the **page**, and
-/// a failed page ends the crawl. Envelope first, then each record on its own, is the difference
-/// between losing one charging point and losing every charging point after it.
-///
-/// # Following the pages
-///
-/// A page says twice whether there is more — once in `last`, once in `totalPages` — and the two
-/// can disagree. Neither is trusted alone:
-///
-/// * `last` wrong in one direction ends a crawl after a third of Europe, silently, with every
-///   count reading as a success.
-/// * `last` wrong in the other, or a server that never advances `number`, is an endless crawl.
-///
-/// So the walk is **bounded by `totalPages` whenever it is known**, `last` ends it when it is not,
-/// an empty page always ends it, and every disagreement is yielded as a
-/// [`PageInconsistent`](CrawlError::PageInconsistent) rather than resolved in silence.
 fn decode_page<T: DeserializeOwned>(
     page: Page<Box<RawValue>>,
     query: PageQuery,
 ) -> (Vec<core::result::Result<T, CrawlError>>, Option<PageQuery>) {
-    let mut items: Vec<core::result::Result<T, CrawlError>> = Vec::with_capacity(page.content.len() + 1);
-
-    let counted = page.total_pages > 0;
-    let more_by_count = counted && query.page + 1 < page.total_pages;
-    let more_by_flag = !page.last;
-
-    let (next, complaint) = if page.content.is_empty() {
-        // Nothing here. Whatever the flags say, asking for the same nothing again is worse.
-        (None, more_by_flag.then(|| format!("page {} is empty but last is false", page.number)))
-    } else if more_by_flag && (more_by_count || !counted) {
-        (Some(query.next()), None)
-    } else if more_by_flag {
-        // The flag wants another page, the count says this was the last: the count wins, because
-        // it is the one that terminates.
-        (None, Some(format!("last is false on page {} of {}", page.number, page.total_pages)))
-    } else if more_by_count {
-        // The flag would end the crawl here and the count says two thirds of the data is still to
-        // come. Ending would look exactly like success.
-        (
-            Some(query.next()),
-            Some(format!(
-                "last is true on page {} of {}; crawling on by totalPages rather than stopping",
-                page.number, page.total_pages
-            )),
-        )
-    } else {
-        (None, None)
-    };
-
-    if let Some(message) = complaint {
+    let step = page.after(query.page, page.content.len());
+    let mut items = Vec::with_capacity(page.content.len() + 1);
+    if let Some(message) = step.complaint {
         items.push(Err(CrawlError::PageInconsistent { page: query.page, message }));
     }
-    for (index, raw) in page.content.into_iter().enumerate() {
-        items.push(match serde_json::from_str::<T>(raw.get()) {
-            Ok(record) => Ok(record),
-            Err(error) => Err(CrawlError::Record { page: query.page, index, message: error.to_string() }),
-        });
-    }
-    (items, next)
+    items.extend(page.content.into_iter().enumerate().map(|(index, raw)| {
+        serde_json::from_str::<T>(raw.get()).map_err(|error| CrawlError::Record {
+            page: query.page,
+            index,
+            message: error.to_string(),
+        })
+    }));
+    (items, step.next.map(|page| PageQuery::at(page, query.size)))
+}
+
+/// `answer`, unless the status it carries reports a failure.
+fn checked<T>(answer: T, status: impl FnOnce(&T) -> Option<&StatusCode>) -> Result<T> {
+    OicpError::check_status(status(&answer))?;
+    Ok(answer)
 }
 
 /// The EMP's client: pulls, remote control, CDR retrieval.
@@ -138,6 +118,7 @@ pub struct EmpClientBuilder {
     environment: Option<HubjectEnv>,
     provider_id: Option<ProviderId>,
     identity: Option<ClientIdentity>,
+    trusted_ca_pem: Option<Vec<u8>>,
     config: Option<ClientConfig>,
 }
 
@@ -163,6 +144,15 @@ impl EmpClientBuilder {
         self
     }
 
+    /// The certificate authority to accept Hubject's servers from, as PEM.
+    ///
+    /// See [`ClientConfig::trusted_ca_pem`].
+    #[must_use]
+    pub fn trusted_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.trusted_ca_pem = Some(pem.into());
+        self
+    }
+
     /// The full configuration.
     #[must_use]
     pub fn config(mut self, config: ClientConfig) -> Self {
@@ -183,6 +173,9 @@ impl EmpClientBuilder {
         let mut config = self.config.unwrap_or_default();
         if let Some(environment) = self.environment {
             config.environment = environment;
+        }
+        if let Some(pem) = self.trusted_ca_pem {
+            config.trusted_ca_pem = Some(pem);
         }
         let identity_warning = warn_on_identity_mismatch(self.identity.as_ref(), provider_id.as_str());
         let transport = Transport::new(config, self.identity.as_ref())?;
@@ -261,7 +254,49 @@ impl EmpClient {
         let base =
             Operation::PullEvseData.url(self.transport.config().environment.base_url(), &self.path_id())?;
         let url = query.append_to(&base);
-        self.transport.post_raw(Operation::PullEvseData, &url, request).await
+        let page: Page<Box<RawValue>> =
+            self.transport.post_raw(Operation::PullEvseData, &url, request).await?;
+        OicpError::check_status(page.status_code.as_ref())?;
+        Ok(page)
+    }
+
+    /// Brings `repository` up to date: plans the pull, crawls it, applies it and commits it.
+    ///
+    /// On an error the copy keeps every record it had, and the next call picks up from the last
+    /// pull that completed.
+    ///
+    /// ```no_run
+    /// # use oicp_kit::client::EmpClient;
+    /// # use oicp_kit::sync::{FileEvseRepository, Planner};
+    /// # use oicp_kit::types::GeoCoordinatesFormat;
+    /// # async fn example(client: &EmpClient) -> Result<(), Box<dyn std::error::Error>> {
+    /// let planner = Planner::new(client.provider_id().clone(), GeoCoordinatesFormat::Google);
+    /// let mut repository = FileEvseRepository::open("evse.json")?;
+    ///
+    /// let report = client.sync_evse_data(&planner, &mut repository).await?;
+    /// println!("{}: {} new, {} skipped", report.kind, report.applied.inserted, report.skipped.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError`], naming the page that failed.
+    pub async fn sync_evse_data<R: EvseRepository>(
+        &self,
+        planner: &Planner,
+        repository: &mut R,
+    ) -> core::result::Result<SyncReport, SyncError<R::Error>> {
+        let mut pull = planner.begin(repository).await.map_err(PullError::Repository)?;
+        while let Some(page) = pull.next_page() {
+            let query = PageQuery::at(page, PageQuery::MAX_SIZE);
+            let fetched = self
+                .pull_evse_data_page_raw(pull.request(), query)
+                .await
+                .map_err(|source| SyncError::Fetch { page, source })?;
+            pull.apply(repository, fetched).await?;
+        }
+        Ok(pull.finish(repository).await?)
     }
 
     /// Crawls every page of a `PullEvseData`, yielding records.
@@ -324,7 +359,10 @@ impl EmpClient {
     ///
     /// See [`OicpError`].
     pub async fn pull_evse_status(&self, request: &PullEvseStatusRequest) -> Result<EvseStatusResponse> {
-        self.transport.post(Operation::PullEvseStatus, &self.path_id(), request).await
+        checked(
+            self.transport.post(Operation::PullEvseStatus, &self.path_id(), request).await?,
+            |answer: &EvseStatusResponse| answer.status_code.as_ref(),
+        )
     }
 
     /// Fetches the status of specific charging points — at most 100 per call.
@@ -336,7 +374,10 @@ impl EmpClient {
         &self,
         request: &PullEvseStatusByIdRequest,
     ) -> Result<EvseStatusByIdResponse> {
-        self.transport.post(Operation::PullEvseStatus, &self.path_id(), request).await
+        checked(
+            self.transport.post(Operation::PullEvseStatus, &self.path_id(), request).await?,
+            |answer: &EvseStatusByIdResponse| answer.status_code.as_ref(),
+        )
     }
 
     /// Fetches the status of every charging point of specific operators.
@@ -348,7 +389,10 @@ impl EmpClient {
         &self,
         request: &PullEvseStatusByOperatorIdRequest,
     ) -> Result<EvseStatusResponse> {
-        self.transport.post(Operation::PullEvseStatus, &self.path_id(), request).await
+        checked(
+            self.transport.post(Operation::PullEvseStatus, &self.path_id(), request).await?,
+            |answer: &EvseStatusResponse| answer.status_code.as_ref(),
+        )
     }
 
     // --- remote control -------------------------------------------------------------------
@@ -392,9 +436,12 @@ impl EmpClient {
         request: &GetChargeDetailRecordsRequest,
         query: PageQuery,
     ) -> Result<ChargeDetailRecordsResponse> {
-        self.transport
+        let page: ChargeDetailRecordsResponse = self
+            .transport
             .post_raw(Operation::GetChargeDetailRecords, &self.cdr_url(request, query)?, request)
-            .await
+            .await?;
+        OicpError::check_status(page.status_code.as_ref())?;
+        Ok(page)
     }
 
     /// Fetches one page of charge detail records with the records left as raw JSON.
@@ -407,9 +454,12 @@ impl EmpClient {
         request: &GetChargeDetailRecordsRequest,
         query: PageQuery,
     ) -> Result<Page<Box<RawValue>>> {
-        self.transport
+        let page: Page<Box<RawValue>> = self
+            .transport
             .post_raw(Operation::GetChargeDetailRecords, &self.cdr_url(request, query)?, request)
-            .await
+            .await?;
+        OicpError::check_status(page.status_code.as_ref())?;
+        Ok(page)
     }
 
     fn cdr_url(&self, request: &GetChargeDetailRecordsRequest, query: PageQuery) -> Result<String> {
@@ -486,7 +536,10 @@ impl EmpClient {
         &self,
         request: &PullPricingProductDataRequest,
     ) -> Result<PricingProductDataResponse> {
-        self.transport.post(Operation::PullPricingProductData, &self.path_id(), request).await
+        checked(
+            self.transport.post(Operation::PullPricingProductData, &self.path_id(), request).await?,
+            |answer: &PricingProductDataResponse| answer.status_code.as_ref(),
+        )
     }
 
     /// Fetches which tariffs apply at which charging points.
@@ -495,7 +548,10 @@ impl EmpClient {
     ///
     /// See [`OicpError`].
     pub async fn pull_evse_pricing(&self, request: &PullEvsePricingRequest) -> Result<EvsePricingResponse> {
-        self.transport.post(Operation::PullEvsePricing, &self.path_id(), request).await
+        checked(
+            self.transport.post(Operation::PullEvsePricing, &self.path_id(), request).await?,
+            |answer: &EvsePricingResponse| answer.status_code.as_ref(),
+        )
     }
 }
 
@@ -540,9 +596,6 @@ mod tests {
 
     #[test]
     fn one_malformed_record_costs_one_record_and_not_the_page() {
-        // The property the crawl is documented to have. It was documented before it was true:
-        // decoding `Page<PullEvseDataRecord>` in one step fails the whole page on any bad record,
-        // and a failed page ends the crawl.
         let good = serde_json::to_string(&samples::pull_evse_data_record("DE*ABC*E1")).unwrap();
         let page = raw_page(0, 1, true, &[&good, r#"{"EvseID":"DE*ABC*E2"}"#, &good]);
 

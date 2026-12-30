@@ -427,20 +427,26 @@ impl PullEvseDataRequest {
         self.last_call.is_some()
     }
 
-    /// The filters that are illegal alongside `LastCall`, and are set.
+    /// The filters that are set and that Hubject refuses together with `LastCall`.
+    ///
+    /// The specification names the first three. Hubject's servers refuse every other filter too,
+    /// with a `400` ([hubject/oicp#104](https://github.com/hubject/oicp/issues/104)).
     #[must_use]
     pub fn conflicting_filters(&self) -> Vec<&'static str> {
-        let mut found = vec![];
-        if self.search_center.is_some() {
-            found.push("SearchCenter");
-        }
-        if self.country_codes.as_ref().is_some_and(|c| !c.is_empty()) {
-            found.push("CountryCodes");
-        }
-        if self.operator_ids.as_ref().is_some_and(|o| !o.is_empty()) {
-            found.push("OperatorIds");
-        }
-        found
+        [
+            (self.search_center.is_some(), "SearchCenter"),
+            (self.country_codes.is_some(), "CountryCodes"),
+            (self.operator_ids.is_some(), "OperatorIds"),
+            (self.authentication_modes.is_some(), "AuthenticationModes"),
+            (self.accessibility.is_some(), "Accessibility"),
+            (self.calibration_law_data_availability.is_some(), "CalibrationLawDataAvailability"),
+            (self.renewable_energy.is_some(), "RenewableEnergy"),
+            (self.is_hubject_compatible.is_some(), "IsHubjectCompatible"),
+            (self.is_open_24_hours.is_some(), "IsOpen24Hours"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect()
     }
 }
 
@@ -453,8 +459,8 @@ impl Validate for PullEvseDataRequest {
                     "LastCall",
                     ViolationCode::ExclusiveChoice,
                     format!(
-                        "LastCall cannot be combined with {}; a delta restricted to a region omits \
-                         charge points that moved out of it, and the EMP's copy keeps stale records",
+                        "LastCall cannot be combined with {}; a filtered delta would omit charging \
+                         points that stopped matching",
                         conflicting.join(", ")
                     ),
                 );

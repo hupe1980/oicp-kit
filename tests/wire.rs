@@ -152,7 +152,19 @@ fn the_specs_pull_evse_data_example_decodes() {
     assert!(request.is_delta());
     let violations = request.validate().expect_err("the spec's own example breaks the exclusivity rule");
     assert!(violations.iter().any(|v| v.pointer == "/LastCall"));
-    assert_eq!(request.conflicting_filters(), vec!["CountryCodes", "OperatorIds"]);
+    assert_eq!(
+        request.conflicting_filters(),
+        [
+            "CountryCodes",
+            "OperatorIds",
+            "AuthenticationModes",
+            "Accessibility",
+            "CalibrationLawDataAvailability",
+            "RenewableEnergy",
+            "IsHubjectCompatible",
+            "IsOpen24Hours",
+        ]
+    );
 }
 
 #[test]
@@ -167,8 +179,8 @@ fn a_page_of_evse_data_decodes_with_its_metadata() {
     });
     let page: EvseDataResponse = serde_json::from_value(json).expect("it decodes");
     page.validate().expect("the page is conformant");
-    assert_eq!(page.next_page(), None);
-    assert!(!page.is_error());
+    assert_eq!(page.after(0, page.content.len()).next, None);
+    assert_eq!(page.failure(), None);
     assert_eq!(page.pageable.as_ref().unwrap().page_size, Some(20));
 }
 

@@ -30,6 +30,7 @@ pub struct CpoClientBuilder {
     environment: Option<HubjectEnv>,
     operator_id: Option<OperatorId>,
     identity: Option<ClientIdentity>,
+    trusted_ca_pem: Option<Vec<u8>>,
     config: Option<ClientConfig>,
 }
 
@@ -55,6 +56,15 @@ impl CpoClientBuilder {
         self
     }
 
+    /// The certificate authority to accept Hubject's servers from, as PEM.
+    ///
+    /// See [`ClientConfig::trusted_ca_pem`].
+    #[must_use]
+    pub fn trusted_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.trusted_ca_pem = Some(pem.into());
+        self
+    }
+
     /// The full configuration, for timeouts and retry policy.
     #[must_use]
     pub fn config(mut self, config: ClientConfig) -> Self {
@@ -75,6 +85,9 @@ impl CpoClientBuilder {
         let mut config = self.config.unwrap_or_default();
         if let Some(environment) = self.environment {
             config.environment = environment;
+        }
+        if let Some(pem) = self.trusted_ca_pem {
+            config.trusted_ca_pem = Some(pem);
         }
         let identity_warning = warn_on_identity_mismatch(self.identity.as_ref(), operator_id.as_str());
         let transport = Transport::new(config, self.identity.as_ref())?;

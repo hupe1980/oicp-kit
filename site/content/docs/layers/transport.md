@@ -1,7 +1,7 @@
 +++
-title = "Transport"
+title = "OICP endpoints and errors"
 weight = 10
-description = "The endpoint table, the page envelope, and what counts as failure."
+description = "Every OICP 2.3 endpoint path by service version and role, the page envelope, and why HTTP 200 can be a failure."
 +++
 
 Nothing here does IO. The client and the server build on it, and so can a partner with its own HTTP
@@ -76,14 +76,15 @@ let query = PageQuery::with_size(2000);         // the spec's default is 20 and 
 let url = query.append_to(&base_url);           // …?page=0&size=2000
 ```
 
-`Page<T>::next_page()` trusts the server's `last` flag over arithmetic on the counts, because on a
-data set changing under a crawl the two can disagree. `Page::validate()` reports a `last` that
-would truncate a crawl.
+`Page::after()` says which page comes next. `totalPages` decides over the `last` flag, because a
+wrong `last` could end a crawl early with every count reading as success; a disagreement is
+reported. `Page::failure()` is the error an answer reports in the shape of a page.
 
 ## What counts as failure
 
 ```rust
 pub enum OicpError {
+    Connect { .. },     // no connection, so nothing was sent         → retry, unless TLS refused it
     Transport { .. },   // the request never got an answer          → retry
     Http { .. },        // a non-2xx status                          → retry on 5xx
     Rejected { .. },    // HTTP 200 with Result: false               → ask the Code

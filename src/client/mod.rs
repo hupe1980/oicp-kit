@@ -41,7 +41,7 @@ mod identity;
 mod retry;
 
 pub use cpo::CpoClient;
-pub use emp::{CrawlError, EmpClient};
+pub use emp::{CrawlError, EmpClient, SyncError};
 pub use http::{ClientConfig, Transport};
 pub use identity::{ClientIdentity, IdentityWarning, PartyId};
 pub use retry::RetryPolicy;

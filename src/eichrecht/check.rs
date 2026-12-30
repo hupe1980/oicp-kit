@@ -64,7 +64,7 @@ impl fmt::Display for Finding {
 #[derive(Clone, Debug, Default)]
 pub struct CdrCheck<'a> {
     evse: Option<&'a EvseDataRecord>,
-    known_products: Vec<String>,
+    known_products: Option<Vec<String>>,
     /// The multiplier on the charging point's rated output, as an exact ratio — 1.2 for 120%.
     max_plausible_factor: Option<Decimal>,
 }
@@ -78,7 +78,7 @@ impl<'a> CdrCheck<'a> {
     /// A check with the default rules.
     #[must_use]
     pub fn new() -> Self {
-        Self { evse: None, known_products: vec![], max_plausible_factor: Some(ratio(120)) }
+        Self { evse: None, known_products: None, max_plausible_factor: Some(ratio(120)) }
     }
 
     /// Also check the rules that depend on the charging point's own data record.
@@ -95,7 +95,7 @@ impl<'a> CdrCheck<'a> {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.known_products = products.into_iter().map(Into::into).collect();
+        self.known_products = Some(products.into_iter().map(Into::into).collect());
         self
     }
 
@@ -269,9 +269,7 @@ impl<'a> CdrCheck<'a> {
     }
 
     fn check_product(&self, cdr: &ChargeDetailRecord, findings: &mut Vec<Finding>) {
-        if self.known_products.is_empty() {
-            return;
-        }
+        let Some(known) = &self.known_products else { return };
         match &cdr.partner_product_id {
             None => findings.push(Finding {
                 severity: Severity::Warning,
@@ -280,7 +278,7 @@ impl<'a> CdrCheck<'a> {
                           not at the tariff the driver was shown"
                     .into(),
             }),
-            Some(product) if !self.known_products.iter().any(|p| p == product.as_str()) => {
+            Some(product) if !known.iter().any(|p| p == product.as_str()) => {
                 findings.push(Finding {
                     severity: Severity::Error,
                     pointer: "/PartnerProductID".into(),
@@ -288,7 +286,7 @@ impl<'a> CdrCheck<'a> {
                         "{:?} is not one of the products this operator has published ({}); \
                          the EMP has no price for it",
                         product.as_str(),
-                        self.known_products.join(", ")
+                        known.join(", ")
                     ),
                 });
             }
@@ -322,7 +320,6 @@ impl<'a> CdrCheck<'a> {
     }
 }
 
-// Fixtures come from `testkit::samples`, so these tests compile when that feature is on.
 /// The index of the first signed value that is out of the specification's order, if any.
 ///
 /// The order is `Start`, then any number of `Progress`, then `End`. Entries whose status is absent
@@ -348,6 +345,7 @@ fn first_out_of_order(values: &[SignedMeteringValue]) -> Option<usize> {
     None
 }
 
+// Fixtures come from `testkit::samples`, so these tests compile when that feature is on.
 #[cfg(all(test, feature = "testkit"))]
 mod tests {
     use super::*;
@@ -478,6 +476,9 @@ mod tests {
 
         let findings = CdrCheck::new().with_known_products(["AC 1"]).run(&cdr());
         assert_eq!(findings, []);
+
+        let findings = CdrCheck::new().with_known_products([""; 0]).run(&cdr());
+        assert_eq!(findings.len(), 1, "an operator that published nothing published no such tariff");
     }
 
     #[test]

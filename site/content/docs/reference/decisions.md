@@ -1,7 +1,7 @@
 +++
 title = "Design decisions"
 weight = 40
-description = "The choices that shaped the crate, and what was rejected."
+description = "Why oicp-kit has one wire model, hand-written identifier grammars, exact decimals, a server trait without defaults and a sync that never empties the copy."
 +++
 
 ## One wire model, not a version tree
@@ -85,11 +85,14 @@ per-process `Identification` constraints, the energy identity, the `IsOpen24Hour
 relationship. Those rules are most of the value here. Instead the model is hand-written and `xtask`
 diffs the *endpoints* against the schemas, which is the part that genuinely drifts.
 
-## Deferred: an OCPI ↔ OICP bridge
+## A full pull never empties the copy
 
-Every roaming platform that speaks both eventually maps `EvseDataRecord` ↔ OCPI `Location`/`EVSE`
-and OICP CDR ↔ OCPI CDR. The mapping is lossy in both directions and belongs in neither crate's
-core. Since Hubject's September 2025 commitment to native OCPI, everyone on OICP will run both
-protocols for years — so a `roaming-bridge` crate on top of `ocpi-kit` and `oicp-kit`, with the same
-loss accounting as `ocpi-kit`'s `convert`, is the obvious next thing. It is out of scope for 0.1,
-but it is why `types` does not leak idioms that would make the mapping awkward.
+Clearing the copy before a full pull is the simple way to drop withdrawn records, and an error on
+page 40 then leaves a fragment that the next delta builds on. So records are replaced in place, and
+what a completed pull did not contain is removed at the end, only when the pull can prove it.
+
+## No OCPI ↔ OICP conversion
+
+The mapping between `EvseDataRecord` and OCPI `Location`/`EVSE`, or between the two CDRs, loses
+information in both directions. What to do about the loss is a decision for the platform that
+speaks both, so neither [ocpi-kit](https://github.com/hupe1980/ocpi-kit) nor this crate makes it.

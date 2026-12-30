@@ -32,7 +32,7 @@ pub use cdr::{
     AuthenticationDataRecord, GetChargeDetailRecordsRequest, ProviderAuthenticationData,
     PushAuthenticationDataRequest,
 };
-pub use page::{Page, Pageable, Sort};
+pub use page::{Page, PageStep, Pageable, Sort};
 pub use pricing::{
     EvsePricingResponse, PricingProductDataResponse, PullEvsePricingRequest, PullPricingProductDataRequest,
 };

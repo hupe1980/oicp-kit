@@ -92,6 +92,19 @@ match item {                                  // for each item the crawl yields
 # }
 ```
 
+## Status
+
+- **Proven:** the endpoints and errata are checked against Hubject's published documents on every
+  push. Delta sync, retries, mutual TLS and the callbacks are tested against `MockHubject` and local
+  servers, including pulls that break at every page.
+- **Not proven:** the crate has not run against Hubject's QA or production system, which needs a
+  contract, and has had no external security audit. Only Hubject certifies a partner.
+- **Not covered:** verifying the signatures of signed metering values, and terminating TLS for the
+  callbacks.
+- **Stability:** 0.x; a minor version may break the API. The minimum supported Rust is 1.88.
+
+[How each claim is checked](https://hupe1980.github.io/oicp-kit/docs/reference/verification/).
+
 ## Features
 
 | Module | Feature | What it gives you |
@@ -100,7 +113,7 @@ match item {                                  // for each item the crawl yields
 | `cpo` | `cpo` | CPO wire model: pushes, authorization, CDRs, notifications, pricing |
 | `emp` | `emp` | EMP wire model: pulls, pagination, CDR retrieval, authentication data |
 | `transport` | `transport` | endpoint table (service × version → path), page envelope, errors |
-| `client` | `client` | async `reqwest` client with mutual TLS, streaming crawls, safe retries |
+| `client` | `client` | async `reqwest` client with mutual TLS, EVSE data sync, streaming crawls, safe retries |
 | `server` | `server` | `axum` router per role, driven by one trait |
 | `sync` | `sync` | `LastCall` delta engine and minimal-push planner |
 | `eichrecht` | `eichrecht` | calibration-law (Eichrecht) data and CDR pre-flight |
@@ -137,24 +150,36 @@ assert_eq!(*hubject.submit_cdr(&invented).unwrap_err().code(), Code::SessionIsIn
 It also enforces one CDR per session and stop-with-the-starting-medium.
 `testkit::scenarios::run_all()` runs Hubject's onboarding sequences against it.
 
-## EVSE delta sync
+## Connecting to Hubject
 
-`sync::Planner` gets the five `LastCall` rules right — exclusive with filters, deletes as
-tombstones, watermark on success, expiry, and a clock-skew guard — and a property test proves that
-any sequence of deltas converges on a full pull:
+Hubject's servers use Hubject's own certificate authority, so the client takes two files from your
+onboarding: your certificate with its key, and Hubject's CA.
 
-```rust
-# use oicp_kit::sync::{InMemoryEvseRepository, Planner, PlannerConfig};
-# use oicp_kit::types::GeoCoordinatesFormat;
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let mut repository = InMemoryEvseRepository::new();
-# let planner = Planner::new(PlannerConfig::new("DE-DCB".parse()?, GeoCoordinatesFormat::Google));
-let (plan, watermark) = planner.begin(&mut repository)?;
-// …crawl every page of plan.request() and apply it…
-planner.commit(&mut repository, watermark)?;   // only now
+```rust,no_run
+use oicp_kit::client::{ClientIdentity, EmpClient};
+use oicp_kit::sync::{FileEvseRepository, Planner};
+use oicp_kit::transport::HubjectEnv;
+use oicp_kit::types::GeoCoordinatesFormat;
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let client = EmpClient::builder()
+    .environment(HubjectEnv::Qa)
+    .provider_id("DE-DCB".parse()?)
+    .identity(ClientIdentity::from_pem_file("client.pem")?)
+    .trusted_ca_pem(std::fs::read("hubject-ca.pem")?)
+    .build()?;
+
+// Everything the first time, `LastCall` deltas after that.
+let planner = Planner::new(client.provider_id().clone(), GeoCoordinatesFormat::Google);
+let mut copy = FileEvseRepository::open("evse.json")?;
+let report = client.sync_evse_data(&planner, &mut copy).await?;
+println!("{}: {} new, {} skipped", report.kind, report.applied.inserted, report.skipped.len());
 # Ok(())
 # }
 ```
+
+A pull that fails loses nothing, and the next one repairs it. Implement `EvseRepository` to keep the
+copy in your database.
 
 For CPOs, `sync::PushPlanner` computes the minimal `insert`/`update`/`delete` set; a full load,
 which replaces everything Hubject holds for the operator, is a separately named method.
@@ -241,6 +266,9 @@ cargo run -p xtask -- features      # every feature builds on its own, warnings 
 Without `fetch-specs`, the checks that read Hubject's documents skip rather than fail.
 `spec-sync --upstream` asks Hubject's remotes whether the documents moved since the pins; CI runs it
 weekly. `seed-fuzz` writes the fuzz corpus, then `cargo +nightly fuzz run wire`.
+
+Please report vulnerabilities privately, as described in the
+[security policy](https://github.com/hupe1980/oicp-kit/blob/main/SECURITY.md).
 
 ## License
 

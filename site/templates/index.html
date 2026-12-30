@@ -26,7 +26,7 @@
 </section>
 
 <section class="pillars" aria-labelledby="pillars-h">
-  <h2 id="pillars-h" class="section-title">Three properties that decide quality</h2>
+  <h2 id="pillars-h" class="section-title">What it gets right</h2>
   <div class="grid-3">
     <article class="card">
       <h3>Energy and money are never floats</h3>
@@ -102,7 +102,7 @@
     </a>
     <a class="tile" href="{{ get_url(path='@/docs/layers/client.md') }}">
       <h3>Client</h3>
-      <p>Mutual TLS with a local certificate check, streaming crawls, and retries that will not start a session twice.</p>
+      <p>Mutual TLS with Hubject's own CA, streaming pulls, and retries that will not start a session twice.</p>
     </a>
     <a class="tile" href="{{ get_url(path='@/docs/layers/server.md') }}">
       <h3>Server</h3>
@@ -110,7 +110,7 @@
     </a>
     <a class="tile" href="{{ get_url(path='@/docs/layers/sync.md') }}">
       <h3>Delta sync</h3>
-      <p>The <code>LastCall</code> engine, with a property test proving any delta sequence converges on a full pull.</p>
+      <p>The <code>LastCall</code> engine, in one call. A failed pull loses nothing, and the next one repairs it.</p>
     </a>
     <a class="tile" href="{{ get_url(path='@/docs/layers/eichrecht.md') }}">
       <h3>CDR pre-flight</h3>
@@ -140,7 +140,7 @@
   <ul class="stats">
     <li><strong>19</strong><span>endpoint paths, each diffed against Hubject's OpenAPI</span></li>
     <li><strong>6</strong><span>spec contradictions found, recorded and handled</span></li>
-    <li><strong>390+</strong><span>tests across ten suites, plus property and fuzz targets</span></li>
+    <li><strong>390+</strong><span>tests, plus property tests and fuzz targets</span></li>
     <li><strong>0</strong><span>floats in the wire model or the engines</span></li>
   </ul>
   <p class="center">
@@ -153,6 +153,8 @@
   "Can I test an OICP integration without a Hubject contract?",
   "Is oicp-kit for CPOs or for EMPs?",
   "How is OICP different from OCPI?",
+  "Why does my client reject Hubject's server certificate?",
+  "How do I keep a local copy of Hubject's EVSE data?",
   "Does oicp-kit verify signed metering values (Eichrecht)?",
 ] -%}
 {%- set answers = [
@@ -161,6 +163,8 @@
   "Yes. MockHubject is the brokering system in a process: it routes authorizations, tracks sessions, refuses duplicate or unknown CDRs with Hubject's status codes, and runs Hubject's onboarding sequences in a unit test or on a local socket.",
   "Both. Each role gets the typed wire model, a client for the calls it makes to Hubject, and a server trait for the calls Hubject makes to it.",
   "OICP is hub-and-spoke: every partner talks only to Hubject over mutual TLS. OCPI is peer-to-peer between parties. For OCPI in Rust, see ocpi-kit.",
+  "Hubject's servers present certificates from Hubject's own certificate authority, which operating systems do not trust. Pass the CA certificate from your onboarding to the client builder with trusted_ca_pem, or to the command line with --ca.",
+  "Call EmpClient::sync_evse_data on a schedule. It pulls everything the first time and LastCall deltas after that, applies deletes, repeats a full pull every seven days, and keeps the copy intact when a pull fails.",
   "No. It carries signed metering values byte for byte and checks the rules OICP states about them before a CDR is submitted; verifying the signatures is the job of transparency software.",
 ] -%}
 <section class="faq" aria-labelledby="faq-h">

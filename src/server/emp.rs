@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 
 use crate::cpo::{
@@ -12,7 +11,9 @@ use crate::cpo::{
     ChargeDetailRecord, ChargingNotification,
 };
 use crate::transport::Operation;
-use crate::types::{Acknowledgement, Code, Validate};
+use crate::types::{Acknowledgement, Code};
+
+use super::{accept, answer};
 
 /// What an EMP must be able to do when Hubject calls it.
 ///
@@ -68,14 +69,6 @@ pub trait EmpService: Send + Sync + 'static {
     }
 }
 
-struct AckResponse(Acknowledgement);
-
-impl IntoResponse for AckResponse {
-    fn into_response(self) -> Response {
-        (axum::http::StatusCode::OK, Json(self.0)).into_response()
-    }
-}
-
 /// Builds the router Hubject calls for an EMP.
 ///
 /// The authorization paths are the CPO-facing ones — Hubject forwards a CPO's `AuthorizeStart` to
@@ -86,41 +79,39 @@ pub fn emp_router<S: EmpService>(service: Arc<S>) -> axum::Router {
     axum::Router::new()
         .route(
             Operation::AuthorizeStart.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
                     Err(refusal) => {
-                        json_ok(&AuthorizationStartResponse::not_authorized(refusal.status_code.code))
+                        answer(&AuthorizationStartResponse::not_authorized(refusal.status_code.code))
                     }
-                    Ok(request) => json_ok(&s.authorize_start(request).await),
+                    Ok(request) => answer(&s.authorize_start(request).await),
                 }
             }),
         )
         .route(
             Operation::AuthorizeStop.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
-                    Err(refusal) => json_ok(&not_authorized_stop(refusal.status_code.code)),
-                    Ok(request) => json_ok(&s.authorize_stop(request).await),
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
+                    Err(refusal) => answer(&not_authorized_stop(refusal.status_code.code)),
+                    Ok(request) => answer(&s.authorize_stop(request).await),
                 }
             }),
         )
         .route(
             Operation::ChargeDetailRecord.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
-                    Err(refusal) => AckResponse(refusal).into_response(),
-                    Ok(cdr) => AckResponse(s.charge_detail_record(cdr).await).into_response(),
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
+                    Err(refusal) => answer(&refusal),
+                    Ok(cdr) => answer(&s.charge_detail_record(cdr).await),
                 }
             }),
         )
         .route(
             Operation::ChargingNotifications.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
-                    Err(refusal) => AckResponse(refusal).into_response(),
-                    Ok(notification) => {
-                        AckResponse(s.charging_notification(notification).await).into_response()
-                    }
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
+                    Err(refusal) => answer(&refusal),
+                    Ok(notification) => answer(&s.charging_notification(notification).await),
                 }
             }),
         )
@@ -139,49 +130,13 @@ fn not_authorized_stop(code: Code) -> AuthorizationStopResponse {
     }
 }
 
-/// Decodes and validates one request, or the refusal to answer with.
-///
-/// The refusal keeps the reason — the decode error, or the violations with their JSON Pointers —
-/// so a partner debugging an integration is told what was wrong rather than just that something
-/// was.
-///
-/// # Errors
-///
-/// Returns the acknowledgement to answer with when the body does not decode, or when it decodes
-/// but the service chooses to refuse it.
-fn accept<S: EmpService, T: serde::de::DeserializeOwned + Validate>(
-    service: &S,
-    body: serde_json::Value,
-) -> Result<T, Acknowledgement> {
-    let request: T = deserialize(body).map_err(|message| {
-        tracing::warn!(target: "oicp_kit::server", %message, "a request could not be decoded");
-        Acknowledgement::failure_with(Code::DataError, message)
-    })?;
-
-    // Parse permissively, validate explicitly: the request decoded, and the service decides what
-    // to do about any violations.
-    if let Err(violations) = request.validate() {
-        tracing::warn!(target: "oicp_kit::server", %violations, "a request is not conformant");
-        if let Some(refusal) = service.on_invalid_request(&violations) {
-            return Err(refusal);
-        }
-    }
-    Ok(request)
-}
-
-fn json_ok<T: serde::Serialize>(value: &T) -> Response {
-    (axum::http::StatusCode::OK, Json(value)).into_response()
-}
-
-fn deserialize<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, String> {
-    serde_path_to_error::deserialize(body).map_err(|e| format!("{} at {}", e.inner(), e.path()))
-}
-
 // Fixtures come from `testkit::samples`, so these tests compile when that feature is on.
 #[cfg(all(test, feature = "testkit"))]
 mod tests {
     use super::*;
+    use crate::server::tests::post_to;
     use crate::testkit::samples;
+    use crate::types::Validate as _;
 
     struct Emp {
         refuse: Option<Code>,
@@ -219,34 +174,62 @@ mod tests {
         Emp { refuse, cdrs: std::sync::Mutex::new(vec![]) }
     }
 
+    async fn send<T: serde::de::DeserializeOwned>(
+        service: &Arc<impl EmpService>,
+        operation: Operation,
+        body: &impl serde::Serialize,
+    ) -> T {
+        post_to(emp_router(service.clone()), operation, serde_json::to_vec(body).unwrap()).await
+    }
+
     #[tokio::test]
     async fn an_authorization_reaches_the_service_and_comes_back_conformant() {
-        let service = emp(None);
-        let body = serde_json::to_value(samples::authorize_start_request("DE*ABC*E1")).unwrap();
-        let request = accept::<_, AuthorizeStartRequest>(&service, body).expect("a conformant request");
-        let answer = service.authorize_start(request).await;
+        let request = samples::authorize_start_request("DE*ABC*E1");
+        let answer: AuthorizationStartResponse =
+            send(&Arc::new(emp(None)), Operation::AuthorizeStart, &request).await;
         assert!(answer.is_authorized());
         assert!(answer.validate().is_ok());
     }
 
     #[tokio::test]
     async fn a_refusal_carries_the_reason_and_validates() {
-        let service = emp(Some(Code::NoValidContract));
-        let answer = service.authorize_start(samples::authorize_start_request("DE*ABC*E1")).await;
+        let request = samples::authorize_start_request("DE*ABC*E1");
+        let service = Arc::new(emp(Some(Code::NoValidContract)));
+        let answer: AuthorizationStartResponse = send(&service, Operation::AuthorizeStart, &request).await;
         assert!(!answer.is_authorized());
         assert_eq!(answer.status_code.code, Code::NoValidContract);
-        // The consistency rule the wire type enforces: a refusal never claims 000.
+        // A refusal never claims 000.
         assert!(answer.validate().is_ok());
     }
 
     #[tokio::test]
     async fn a_cdr_reaches_the_service() {
-        let service = emp(None);
+        let service = Arc::new(emp(None));
         let cdr = samples::charge_detail_record("DE*ABC*E1", samples::session_id());
-        let body = serde_json::to_value(&cdr).unwrap();
-        let request = accept::<_, ChargeDetailRecord>(&service, body).expect("a conformant CDR");
-        assert!(service.charge_detail_record(request).await.is_success());
+        let answer: Acknowledgement = send(&service, Operation::ChargeDetailRecord, &cdr).await;
+        assert!(answer.is_success());
         assert_eq!(service.cdrs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_decoded_is_answered_in_the_shape_of_its_operation() {
+        let service = Arc::new(emp(None));
+        for body in [&b"{"[..], b"", br#"{"not":"a request"}"#] {
+            let post = |operation| {
+                post_to::<serde_json::Value>(emp_router(service.clone()), operation, body.to_vec())
+            };
+            for operation in [Operation::AuthorizeStart, Operation::AuthorizeStop] {
+                let answer = post(operation).await;
+                assert_eq!(answer["AuthorizationStatus"], "NotAuthorized", "{operation:?}");
+                assert_eq!(answer["StatusCode"]["Code"], "022");
+            }
+            for operation in [Operation::ChargeDetailRecord, Operation::ChargingNotifications] {
+                let answer = post(operation).await;
+                assert_eq!(answer["Result"], false, "{operation:?}");
+                assert_eq!(answer["StatusCode"]["Code"], "022");
+            }
+        }
+        assert!(service.cdrs.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -254,18 +237,14 @@ mod tests {
         let mut cdr = samples::charge_detail_record("DE*ABC*E1", samples::session_id());
         cdr.consumed_energy = crate::types::Number::from(99); // contradicts the meter readings
 
-        let service = emp(None);
-        let body = serde_json::to_value(&cdr).unwrap();
-        assert!(
-            accept::<_, ChargeDetailRecord>(&service, body.clone()).is_err(),
-            "the default refuses a CDR whose energy contradicts its meter readings"
-        );
+        let service = Arc::new(emp(None));
+        let refused: Acknowledgement = send(&service, Operation::ChargeDetailRecord, &cdr).await;
+        assert_eq!(*refused.code(), Code::DataError);
         assert!(service.cdrs.lock().unwrap().is_empty());
 
-        let tolerant = Tolerant(std::sync::Mutex::new(vec![]));
-        let request =
-            accept::<_, ChargeDetailRecord>(&tolerant, body).expect("a tolerant service bills it anyway");
-        assert!(tolerant.charge_detail_record(request).await.is_success());
+        let tolerant = Arc::new(Tolerant(std::sync::Mutex::new(vec![])));
+        let accepted: Acknowledgement = send(&tolerant, Operation::ChargeDetailRecord, &cdr).await;
+        assert!(accepted.is_success());
         assert_eq!(tolerant.0.lock().unwrap().len(), 1);
     }
 

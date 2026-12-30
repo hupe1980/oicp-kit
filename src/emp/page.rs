@@ -55,9 +55,8 @@ pub struct Pageable {
 /// hundreds of thousands of records. The spec's answer is `?page=0&size=20` on the query string,
 /// with this envelope in the response.
 ///
-/// The client crawls these for you: [`CrawlEvseData`](crate::client::EmpClient) yields records,
-/// not pages, and never holds more than one page in memory. Use this type directly only when you
-/// want the page metadata.
+/// The client crawls these for you, one page in memory at a time. Use this type directly only when
+/// you want the page metadata.
 ///
 /// Spec: the response bodies of `eRoamingEVSEData` and `eRoamingChargeDetailRecords`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,19 +96,33 @@ pub struct Page<T> {
 }
 
 impl<T> Page<T> {
-    /// The number of the next page, or `None` on the last one.
-    ///
-    /// Trusts [`last`](Self::last) over arithmetic on the counts: Hubject computes it, and on a
-    /// data set that is changing under a crawl the two can disagree.
+    /// The failure this page reports, if it is an error answer in the shape of a page.
     #[must_use]
-    pub fn next_page(&self) -> Option<u32> {
-        if self.last { None } else { Some(self.number + 1) }
+    pub fn failure(&self) -> Option<&StatusCode> {
+        self.status_code.as_ref().filter(|status| !status.is_success())
     }
 
-    /// Whether the query itself failed, whatever the HTTP status was.
+    /// Whether to fetch another page after this one, which was asked for as page `asked` and
+    /// carried `records` records.
+    ///
+    /// A page says twice whether there is more, in `last` and in `totalPages`, and the two can
+    /// disagree. Believing `last` could end a crawl early with every count reading as success, or
+    /// never end it. So `totalPages` decides whenever it is known, `last` decides when it is not,
+    /// an empty page always ends the crawl, and a disagreement is reported.
     #[must_use]
-    pub fn is_error(&self) -> bool {
-        self.status_code.as_ref().is_some_and(|s| !s.is_success())
+    pub fn after(&self, asked: u32, records: usize) -> PageStep {
+        let counted = self.total_pages > 0;
+        let more_by_count = counted && asked + 1 < self.total_pages;
+        let more_by_flag = !self.last;
+        let more = records > 0 && if counted { more_by_count } else { more_by_flag };
+        let complaint = if records == 0 && (more_by_flag || more_by_count) {
+            Some(format!("page {asked} of {} is empty but not the last", self.total_pages))
+        } else if counted && more_by_flag != more_by_count {
+            Some(format!("last is {} on page {asked} of {}", self.last, self.total_pages))
+        } else {
+            None
+        };
+        PageStep { next: more.then_some(asked + 1), complaint }
     }
 
     /// The records, consuming the page.
@@ -118,20 +131,44 @@ impl<T> Page<T> {
         self.content
     }
 
-    /// Applies a fallible `f` to every record, keeping the page metadata.
-    ///
-    /// Stops at the first failure. Use it where a page has to arrive whole — and the crawls, where
-    /// it does not, decode each record on its own instead.
+    /// Applies a fallible `f` to every record, stopping at the first failure.
     ///
     /// # Errors
     ///
     /// Whatever `f` returns.
-    pub fn try_map<U, E>(self, mut f: impl FnMut(T) -> Result<U, E>) -> Result<Page<U>, E> {
-        let mut content = Vec::with_capacity(self.content.len());
-        for item in self.content {
-            content.push(f(item)?);
-        }
-        Ok(Page {
+    pub fn try_map<U, E>(self, f: impl FnMut(T) -> Result<U, E>) -> Result<Page<U>, E> {
+        let (envelope, content) = self.split();
+        Ok(envelope.with(content.into_iter().map(f).collect::<Result<_, E>>()?))
+    }
+
+    /// Applies `f` to every record, keeping those for which it returns `Some`.
+    pub fn filter_map<U>(self, f: impl FnMut(T) -> Option<U>) -> Page<U> {
+        let (envelope, content) = self.split();
+        envelope.with(content.into_iter().filter_map(f).collect())
+    }
+
+    fn split(self) -> (Page<core::convert::Infallible>, Vec<T>) {
+        (
+            Page {
+                content: vec![],
+                number: self.number,
+                size: self.size,
+                total_elements: self.total_elements,
+                total_pages: self.total_pages,
+                first: self.first,
+                last: self.last,
+                number_of_elements: self.number_of_elements,
+                empty: self.empty,
+                pageable: self.pageable,
+                status_code: self.status_code,
+                extensions: self.extensions,
+            },
+            self.content,
+        )
+    }
+
+    fn with<U>(self, content: Vec<U>) -> Page<U> {
+        Page {
             content,
             number: self.number,
             size: self.size,
@@ -144,26 +181,17 @@ impl<T> Page<T> {
             pageable: self.pageable,
             status_code: self.status_code,
             extensions: self.extensions,
-        })
-    }
-
-    /// Applies `f` to every record, keeping the page metadata.
-    pub fn map<U>(self, f: impl FnMut(T) -> U) -> Page<U> {
-        Page {
-            content: self.content.into_iter().map(f).collect(),
-            number: self.number,
-            size: self.size,
-            total_elements: self.total_elements,
-            total_pages: self.total_pages,
-            first: self.first,
-            last: self.last,
-            number_of_elements: self.number_of_elements,
-            empty: self.empty,
-            pageable: self.pageable,
-            status_code: self.status_code,
-            extensions: self.extensions,
         }
     }
+}
+
+/// Where a crawl goes after a page. See [`Page::after`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageStep {
+    /// The page to fetch next, or `None` at the end.
+    pub next: Option<u32>,
+    /// How the page's paging fields contradict each other, if they do.
+    pub complaint: Option<String>,
 }
 
 impl<T: Validate> Validate for Page<T> {
@@ -231,14 +259,41 @@ mod tests {
     }
 
     #[test]
-    fn a_crawl_follows_next_page_until_last() {
+    fn a_crawl_visits_every_page_once() {
         let mut visited = vec![];
-        let mut n = Some(0);
-        while let Some(current) = n {
+        let mut next = Some(0);
+        while let Some(current) = next {
             visited.push(current);
-            n = page(current, 3, vec![1, 2]).next_page();
+            let step = page(current, 3, vec![1, 2]).after(current, 2);
+            assert_eq!(step.complaint, None);
+            next = step.next;
         }
-        assert_eq!(visited, vec![0, 1, 2]);
+        assert_eq!(visited, [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_count_outranks_the_last_flag_and_the_contradiction_is_reported() {
+        let mut early = page(0, 3, vec![1]);
+        early.last = true;
+        let step = early.after(0, 1);
+        assert_eq!(step.next, Some(1), "stopping here would look like success");
+        assert!(step.complaint.is_some());
+
+        let mut endless = page(2, 3, vec![1]);
+        endless.last = false;
+        let step = endless.after(2, 1);
+        assert_eq!(step.next, None);
+        assert!(step.complaint.is_some());
+    }
+
+    #[test]
+    fn without_a_count_the_flag_decides_and_an_empty_page_ends_it() {
+        let mut uncounted = page(0, 0, vec![1]);
+        uncounted.last = false;
+        assert_eq!(uncounted.after(0, 1), PageStep { next: Some(1), complaint: None });
+        let step = uncounted.after(4, 0);
+        assert_eq!(step.next, None, "asking for the same nothing again never ends");
+        assert!(step.complaint.is_some());
     }
 
     #[test]
@@ -262,7 +317,7 @@ mod tests {
     fn an_empty_result_set_is_a_single_last_page() {
         let p = page(0, 0, vec![]);
         assert!(p.last);
-        assert_eq!(p.next_page(), None);
+        assert_eq!(p.after(0, 0), PageStep { next: None, complaint: None });
         assert!(p.validate().is_ok());
     }
 }

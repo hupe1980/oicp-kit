@@ -1,7 +1,7 @@
 +++
 title = "Install"
 weight = 20
-description = "Adding the crate, choosing features, and what each one pulls in."
+description = "Add oicp-kit to a Rust project and choose the cargo features for a CPO or an EMP integration with Hubject."
 +++
 
 ```console
@@ -19,7 +19,7 @@ runtime and no HTTP client.
 | `emp` | — | the EMP half |
 | `transport` | `http` | the endpoint table, paging, error mapping |
 | `client` | `reqwest`, `tokio`, `rustls`, `tracing` | talking to Hubject |
-| `server` | `axum`, `tower`, `tokio` | the half Hubject calls |
+| `server` | `axum`, `tokio`, `tracing` | the half Hubject calls |
 | `sync` | — | the delta engine and the push planner |
 | `eichrecht` | — | calibration-law types and CDR pre-flight |
 | `testkit` | — | samples, `MockHubject`, onboarding scenarios |
@@ -31,20 +31,20 @@ runtime and no HTTP client.
 A typical CPO:
 
 ```toml
-oicp-kit = { version = "0.2", features = ["client", "server", "sync", "eichrecht"] }
+oicp-kit = { version = "0.3", features = ["client", "server", "sync", "eichrecht"] }
 ```
 
 A typical EMP:
 
 ```toml
-oicp-kit = { version = "0.2", features = ["client", "server", "sync"] }
+oicp-kit = { version = "0.3", features = ["client", "server", "sync"] }
 ```
 
 Add `testkit` as a dev-dependency either way — it is how you test without onboarding:
 
 ```toml
 [dev-dependencies]
-oicp-kit = { version = "0.2", features = ["testkit"] }
+oicp-kit = { version = "0.3", features = ["testkit"] }
 ```
 
 ## The CLI

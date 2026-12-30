@@ -1,6 +1,6 @@
 //! `MockHubject` — a brokering system in a process, so integration can start before onboarding does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use crate::cpo::DeltaType;
@@ -13,7 +13,6 @@ use crate::emp::{
     EvseStatusByIdResponse, EvseStatusRecords, EvseStatusResponse, EvseStatuses, OperatorEvseStatusRecords,
     Page, PullEvseDataRecord, PullEvseDataRequest, PullEvseStatusByIdRequest, PullEvseStatusRequest,
 };
-use crate::sync::{EvseRepository, InMemoryEvseRepository};
 use crate::transport::PageQuery;
 use crate::types::{
     Acknowledgement, ActionType, Code, DateTime, EvcoId, EvseId, Extensions, Identification, OperatorId,
@@ -199,10 +198,10 @@ pub struct MockHubject {
 }
 
 struct Inner {
-    evse_data: BTreeMap<String, InMemoryEvseRepository>,
+    evse_data: BTreeMap<String, BTreeMap<EvseId, PullEvseDataRecord>>,
     /// When each charging point last changed, and how. Without this the broker cannot answer a
     /// `LastCall` delta faithfully, and the delta engine's whole code path goes untested.
-    history: BTreeMap<String, (DateTime, DeltaType)>,
+    history: BTreeMap<EvseId, (DateTime, DeltaType)>,
     statuses: BTreeMap<String, EvseStatusRecord>,
     emps: Vec<MockEmp>,
     sessions: BTreeMap<String, MockSession>,
@@ -260,20 +259,28 @@ impl MockHubject {
         let mut inner = self.lock();
         let repo = inner.evse_data.entry(operator.canonical()).or_default();
 
-        if request.action_type.is_destructive_replace() {
-            repo.clear().ok();
-        }
         let records = &request.operator_evse_data.evse_data_record;
-        let mut changes: Vec<(String, DeltaType)> = vec![];
+        let mut changes: Vec<(EvseId, DeltaType)> = vec![];
+        if request.action_type.is_destructive_replace() {
+            // What a `fullLoad` does not contain is withdrawn, and a delta has to say so.
+            let kept: BTreeSet<&EvseId> = records.iter().map(|r| &r.evse_id).collect();
+            repo.retain(|id, _| {
+                let keep = kept.contains(id);
+                if !keep {
+                    changes.push((id.clone(), DeltaType::Delete));
+                }
+                keep
+            });
+        }
         for record in records {
             let pull = to_pull_record(record, &operator, request.operator_evse_data.operator_name.as_str());
-            let key = record.evse_id.canonical();
+            let id = record.evse_id.clone();
             if request.action_type == ActionType::Delete {
-                repo.delete(&record.evse_id).ok();
-                changes.push((key, DeltaType::Delete));
+                repo.remove(&id);
+                changes.push((id, DeltaType::Delete));
             } else {
-                let is_new = repo.upsert(pull).unwrap_or(true);
-                changes.push((key, if is_new { DeltaType::Insert } else { DeltaType::Update }));
+                let is_new = repo.insert(id.clone(), pull).is_none();
+                changes.push((id, if is_new { DeltaType::Insert } else { DeltaType::Update }));
             }
         }
         let now = DateTime::now();
@@ -329,18 +336,15 @@ impl MockHubject {
         // points, which a scan of the live records alone could never produce.
         if let Some(since) = &request.last_call {
             let mut changed: Vec<PullEvseDataRecord> = vec![];
-            for (key, (at, delta)) in &inner.history {
+            for (id, (at, delta)) in &inner.history {
                 if at <= since {
                     continue;
                 }
-                let live = inner
-                    .evse_data
-                    .values()
-                    .find_map(|repo| repo.iter().find(|r| r.evse_id.canonical() == *key).cloned());
+                let live = inner.evse_data.values().find_map(|repo| repo.get(id)).cloned();
                 match (delta, live) {
                     // A withdrawal is a tombstone: the EvseID, and nothing worth keeping.
                     (DeltaType::Delete, _) | (_, None) => {
-                        let mut tombstone = crate::testkit::samples::pull_evse_data_record(key);
+                        let mut tombstone = crate::testkit::samples::pull_evse_data_record(id.as_str());
                         tombstone.delta_type = Some(DeltaType::Delete);
                         changed.push(tombstone);
                     }
@@ -350,7 +354,6 @@ impl MockHubject {
                     }
                 }
             }
-            changed.sort_by_key(|r| r.evse_id.canonical());
             for record in &mut changed {
                 if let Some(converted) =
                     record.geo_coordinates.to_format(request.geo_coordinates_response_format)
@@ -364,7 +367,7 @@ impl MockHubject {
         let mut all: Vec<PullEvseDataRecord> = inner
             .evse_data
             .values()
-            .flat_map(|repo| repo.iter().cloned().collect::<Vec<_>>())
+            .flat_map(|repo| repo.values().cloned())
             .filter(|record| {
                 request.is_hubject_compatible.is_none_or(|want| want == record.is_hubject_compatible)
                     && request.is_open_24_hours.is_none_or(|want| want == record.is_open_24_hours)
@@ -398,7 +401,7 @@ impl MockHubject {
         let mut by_operator: BTreeMap<String, (OperatorId, Vec<EvseStatusRecord>)> = BTreeMap::new();
 
         for repo in inner.evse_data.values() {
-            for record in repo.iter() {
+            for record in repo.values() {
                 let status = inner.statuses.get(&record.evse_id.canonical()).map_or_else(
                     || EvseStatusRecord {
                         evse_id: record.evse_id.clone(),
@@ -451,7 +454,7 @@ impl MockHubject {
             .iter()
             .map(|evse_id| {
                 inner.statuses.get(&evse_id.canonical()).cloned().unwrap_or_else(|| {
-                    let known = inner.evse_data.values().any(|r| r.get(evse_id).ok().flatten().is_some());
+                    let known = inner.evse_data.values().any(|r| r.contains_key(evse_id));
                     EvseStatusRecord {
                         evse_id: evse_id.clone(),
                         evse_status: if known {
@@ -746,7 +749,7 @@ impl MockHubject {
     /// How many charging points it holds.
     #[must_use]
     pub fn evse_count(&self) -> usize {
-        self.lock().evse_data.values().filter_map(|r| usize::try_from(r.len().ok()?).ok()).sum()
+        self.lock().evse_data.values().map(BTreeMap::len).sum()
     }
 
     /// The status it last saw for `evse_id`.
@@ -756,14 +759,14 @@ impl MockHubject {
     }
 
     fn knows_evse(&self, evse_id: &EvseId) -> bool {
-        self.lock().evse_data.values().any(|repo| repo.get(evse_id).ok().flatten().is_some())
+        self.lock().evse_data.values().any(|repo| repo.contains_key(evse_id))
     }
 
     fn evse_is_hubject_compatible(&self, evse_id: &EvseId) -> bool {
         self.lock()
             .evse_data
             .values()
-            .find_map(|repo| repo.get(evse_id).ok().flatten())
+            .find_map(|repo| repo.get(evse_id))
             .is_some_and(|r| r.is_hubject_compatible)
     }
 
@@ -795,6 +798,12 @@ impl MockHubject {
         });
         response
     }
+}
+
+/// The only page of a pull that returned `records`.
+#[must_use]
+pub fn page_of<T>(records: Vec<T>) -> Page<T> {
+    paginate(records, PageQuery::at(0, PageQuery::MAX_SIZE))
 }
 
 /// Splits `all` into the page `query` asks for, with spec-accurate metadata.
@@ -1122,7 +1131,7 @@ mod tests {
             let page = hubject.pull_evse_data(&request, current);
             assert!(page.validate().is_ok());
             seen.extend(page.content.iter().map(|r| r.evse_id.canonical()));
-            query = page.next_page().map(|n| PageQuery::at(n, 10));
+            query = page.after(current.page, page.content.len()).next.map(|n| PageQuery::at(n, 10));
         }
         seen.sort_unstable();
         seen.dedup();

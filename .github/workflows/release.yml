@@ -8,7 +8,7 @@ name: release
 # on that environment to make the upload a two-person job.
 #
 #   cargo run -p xtask -- all --upstream   # locally first
-#   git tag v0.1.0 && git push origin v0.1.0
+#   git tag v0.3.0 && git push origin v0.3.0
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+*']
@@ -64,8 +64,8 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-features --all-targets --locked -- -D warnings
-      - run: cargo test --all-features --locked
+      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
       - run: cargo run -p xtask --locked -- no-floats
 
       # A release claims to implement OICP 2.3 at the commits `PROTOCOL.md` pins. If Hubject has
@@ -76,14 +76,18 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+          arguments: --workspace --all-features
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          manifest-path: fuzz/Cargo.toml
+          arguments: --all-features
 
       # Package exactly what will be uploaded, and compile it, before the upload can happen.
       - run: cargo publish --dry-run --locked
 
-      # …and look at what went in. A dry run is happy to package anything under the size limit:
-      # `cargo package` shipped 1282 files of mutation-testing output that git was ignoring, at
-      # 7 MiB compressed, and said nothing. `exclude` in Cargo.toml is the fix; this is the check
-      # that it still works.
+      # A dry run packages anything under the size limit, so check that `exclude` in Cargo.toml
+      # still works.
       #
       # The allowlist is what a *committed* tree packages. Cargo lists files differently when they
       # are untracked, so derive it with `cargo package --list` on a clean checkout — not on a
@@ -128,7 +132,21 @@ jobs:
           ' CHANGELOG.md > notes.md
           test -s notes.md || { echo "::error::empty release notes"; exit 1; }
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+      # What the `oicp` binary, and so every feature, is built from.
+      - name: software bill of materials
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --manifest-path Cargo.toml --format json --spec-version 1.6 --features cli \
+            --override-filename "oicp-kit-${{ needs.verify.outputs.version }}.cdx"
+          jq -e '.specVersion == "1.6" and .metadata.component.name == "oicp-kit"' \
+            "oicp-kit-${{ needs.verify.outputs.version }}.cdx.json" > /dev/null
+
       - name: github release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes-file notes.md
+        run: |
+          gh release create "${{ github.ref_name }}" "oicp-kit-${{ needs.verify.outputs.version }}.cdx.json" \
+            --title "${{ github.ref_name }}" --notes-file notes.md --verify-tag

@@ -1,0 +1,27 @@
+# oicp-kit
+
+> Rust crate for OICP 2.3 (Open InterCharge Protocol), the EV charging roaming protocol of Hubject. For Charge Point Operators (CPO) and e-Mobility Providers (EMP): typed wire model, mutual-TLS client, axum server for Hubject's callbacks, EVSE delta sync, CDR pre-flight, and MockHubject, a broker simulator for tests. MIT OR Apache-2.0. Not affiliated with Hubject.
+
+## Start
+
+- [What is OICP?](https://hupe1980.github.io/oicp-kit/docs/getting-started/oicp-in-brief/): hub and spoke, both directions, service versions, differences from OCPI
+- [Install](https://hupe1980.github.io/oicp-kit/docs/getting-started/install/): cargo features for a CPO or an EMP
+- [First request](https://hupe1980.github.io/oicp-kit/docs/getting-started/first-request/): certificates, publishing a charging point, serving remote starts
+- [Command line](https://hupe1980.github.io/oicp-kit/docs/getting-started/cli/): validate payloads, explain ids, run a local Hubject simulator
+
+## Guides
+
+- [Client](https://hupe1980.github.io/oicp-kit/docs/layers/client/): mutual TLS with Hubject's own CA, crawls, retries
+- [Server](https://hupe1980.github.io/oicp-kit/docs/layers/server/): AuthorizeRemoteStart and the other callbacks
+- [EVSE delta sync](https://hupe1980.github.io/oicp-kit/docs/layers/sync/): LastCall, full pulls, deletes, your own storage
+- [CDR pre-flight](https://hupe1980.github.io/oicp-kit/docs/layers/eichrecht/): Eichrecht and plausibility checks
+- [Hubject simulator](https://hupe1980.github.io/oicp-kit/docs/layers/testkit/): test without a contract
+- [Identifiers](https://hupe1980.github.io/oicp-kit/docs/concepts/identifiers/): EvseID and EvcoID grammars
+
+## Reference
+
+- [Errata](https://hupe1980.github.io/oicp-kit/docs/reference/errata/): where Hubject's OICP 2.3 documents contradict each other
+- [Status and verification](https://hupe1980.github.io/oicp-kit/docs/reference/verification/): what is proven and what is not
+- [Security](https://hupe1980.github.io/oicp-kit/docs/reference/security/)
+- [API reference](https://docs.rs/oicp-kit)
+- [Source](https://github.com/hupe1980/oicp-kit)

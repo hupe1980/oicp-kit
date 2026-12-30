@@ -1,7 +1,7 @@
 +++
-title = "CDR pre-flight"
+title = "CDR pre-flight and Eichrecht"
 weight = 50
-description = "German calibration law, and catching a rejected CDR before the session is a month old."
+description = "Check an OICP charge detail record before submitting it: signed metering values under German calibration law, plausibility, tariffs and field rules."
 +++
 
 Hubject validates a CDR when it is submitted, and the EMP validates it again when it is billed — by
@@ -65,7 +65,8 @@ The default margin is 120%, because `Power` is the rated maximum of one facility
 a charging point may have several. Tune it with `with_plausibility_margin_percent`, or turn it off.
 
 **Unpublished tariffs.** A `PartnerProductID` the operator never published has no price at the EMP,
-so the session settles at whatever the default turns out to be.
+so the session settles at whatever the default turns out to be. Passing an empty list means the
+operator has published none.
 
 **Everything `validate()` checks**, folded in — the energy identity, the timestamp order, the field
 limits — so one call covers the lot.

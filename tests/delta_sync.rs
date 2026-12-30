@@ -1,266 +1,257 @@
-//! The delta engine against a broker: the whole loop, including the parts that go wrong.
+//! Pulls of EVSE data that go wrong in every way they can, and what is left of the copy.
 
 use core::time::Duration;
 
-use oicp_kit::cpo::DeltaType;
+use oicp_kit::client::{EmpClient, SyncError};
+use oicp_kit::cpo::PushEvseDataRequest;
+use oicp_kit::emp::{Page, PullEvseDataRecord};
 use oicp_kit::sync::{
-    self, EvseRepository, FullPullReason, InMemoryEvseRepository, Plan, Planner, PlannerConfig,
+    Applied, Change, EvsePull, EvseRepository as _, FullPullReason, InMemoryEvseRepository, Planner,
+    PullError, PullKind, PushPlanner, SyncReport,
 };
-use oicp_kit::testkit::{MockEmp, MockHubject, samples};
+use oicp_kit::testkit::{MockHubject, MockHubjectServer, samples};
 use oicp_kit::transport::PageQuery;
-use oicp_kit::types::{DateTime, GeoCoordinatesFormat, ProviderId, Validate};
+use oicp_kit::types::{Code, DateTime, GeoCoordinatesFormat, Validate as _};
+use serde_json::value::RawValue;
 
-fn provider() -> ProviderId {
-    "DE-DCB".parse().expect("valid")
-}
+const SIZE: u32 = 2;
 
 fn planner() -> Planner {
-    Planner::new(PlannerConfig::new(provider(), GeoCoordinatesFormat::Google))
+    Planner::new("DE-DCB".parse().unwrap(), GeoCoordinatesFormat::Google)
 }
 
-fn broker_with(fleet: u32) -> MockHubject {
-    let mut hubject = MockHubject::new();
-    hubject.register_emp(MockEmp::permissive(provider()));
-    for i in 0..fleet {
-        hubject.push_evse_data(&samples::evse_data_record(&format!("DE*ABC*E{i}")).into()).expect("push");
+fn broker(fleet: impl IntoIterator<Item = u32>) -> MockHubject {
+    let hubject = MockHubject::new();
+    for n in fleet {
+        push(&hubject, n);
     }
     hubject
 }
 
-/// One full crawl, applied. Returns how many records were seen.
-fn crawl(
-    hubject: &MockHubject,
-    repository: &mut InMemoryEvseRepository,
-    planner: &Planner,
-    size: u32,
-) -> u64 {
-    let (plan, watermark) = planner.plan(repository).expect("planning");
-    if plan.replaces_everything() {
-        repository.clear().expect("clear");
+fn push(hubject: &MockHubject, n: u32) {
+    hubject.push_evse_data(&samples::evse_data_record(&format!("DE*ABC*E{n}")).into()).unwrap();
+}
+
+fn withdraw(hubject: &MockHubject, n: u32) {
+    let mut request: PushEvseDataRequest = samples::evse_data_record(&format!("DE*ABC*E{n}")).into();
+    request.action_type = oicp_kit::types::ActionType::Delete;
+    hubject.push_evse_data(&request).unwrap();
+}
+
+fn page(hubject: &MockHubject, pull: &EvsePull) -> Page<PullEvseDataRecord> {
+    hubject.pull_evse_data(pull.request(), PageQuery::at(pull.next_page().unwrap(), SIZE))
+}
+
+fn raw(page: Page<PullEvseDataRecord>) -> Page<Box<RawValue>> {
+    page.filter_map(|record| serde_json::value::to_raw_value(&record).ok())
+}
+
+async fn run(hubject: &MockHubject, mut pull: EvsePull, copy: &mut InMemoryEvseRepository) -> SyncReport {
+    while pull.next_page().is_some() {
+        pull.apply_records(copy, page(hubject, &pull)).await.unwrap();
     }
-    let mut seen = 0;
-    let mut query = Some(PageQuery::with_size(size));
-    while let Some(current) = query {
-        let page = hubject.pull_evse_data(plan.request(), current);
-        page.validate().expect("the mock's pages are conformant");
-        seen += page.content.len() as u64;
-        query = page.next_page().map(|n| PageQuery::at(n, size));
-        sync::apply(repository, page.content).expect("apply");
+    pull.finish(copy).await.unwrap()
+}
+
+async fn sync(hubject: &MockHubject, copy: &mut InMemoryEvseRepository) -> SyncReport {
+    let pull = planner().begin(copy).await.unwrap();
+    run(hubject, pull, copy).await
+}
+
+fn ids(copy: &InMemoryEvseRepository) -> Vec<&str> {
+    copy.iter().map(|record| record.evse_id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_first_pull_is_full_and_a_second_brings_only_changes() {
+    let hubject = broker(0..5);
+    let mut copy = InMemoryEvseRepository::new();
+    let first = sync(&hubject, &mut copy).await;
+    assert_eq!(first.kind, PullKind::Full(FullPullReason::NoBaseline));
+    assert_eq!(first.applied, Applied { inserted: 5, updated: 0, deleted: 0 });
+
+    push(&hubject, 9);
+    withdraw(&hubject, 0);
+    let second = sync(&hubject, &mut copy).await;
+    assert!(matches!(second.kind, PullKind::Delta { .. }));
+    assert_eq!((second.applied.inserted, second.applied.deleted), (1, 1));
+    assert_eq!(ids(&copy), ["DE*ABC*E1", "DE*ABC*E2", "DE*ABC*E3", "DE*ABC*E4", "DE*ABC*E9"]);
+    assert!(copy.iter().all(|record| record.delta_type.is_none()), "deltaType is not stored");
+}
+
+#[tokio::test]
+async fn a_full_load_reaches_the_emp_as_withdrawals() {
+    let hubject = broker(0..3);
+    let mut copy = InMemoryEvseRepository::new();
+    let _ = sync(&hubject, &mut copy).await;
+
+    let only = vec![samples::evse_data_record("DE*ABC*E1")];
+    let name = oicp_kit::types::Text::new("ABC").unwrap();
+    hubject.push_evse_data(&PushPlanner::full_load("DE*ABC".parse().unwrap(), name, only)).unwrap();
+    let _ = sync(&hubject, &mut copy).await;
+    assert_eq!(ids(&copy), ["DE*ABC*E1"]);
+}
+
+/// The defect this design replaces: a full pull that emptied the copy first and then failed left a
+/// fragment, and the next delta built on it.
+#[tokio::test]
+async fn a_full_pull_broken_at_any_page_loses_nothing_and_the_next_pull_converges() {
+    let hubject = broker(0..5);
+    let mut synced = InMemoryEvseRepository::new();
+    let _ = sync(&hubject, &mut synced).await;
+    let state = synced.state().await.unwrap();
+
+    for broken_after in 0..=3 {
+        let mut copy = synced.clone();
+        let mut pull = planner().begin_baseline();
+        for _ in 0..broken_after {
+            pull.apply_records(&mut copy, page(&hubject, &pull)).await.unwrap();
+        }
+        if pull.next_page().is_some() {
+            let refused = pull.finish(&mut copy).await.unwrap_err();
+            assert!(matches!(refused, PullError::Unfinished { next } if next == broken_after));
+        }
+        assert_eq!(copy.len(), 5, "broken after {broken_after} pages");
+        assert_eq!(copy.state().await.unwrap(), state, "the state did not move");
+
+        let _ = sync(&hubject, &mut copy).await;
+        assert_eq!(ids(&copy), ids(&synced));
     }
-    planner.commit(repository, watermark).expect("commit");
-    seen
+}
+
+#[tokio::test]
+async fn a_completed_full_pull_removes_what_is_gone() {
+    let hubject = broker(0..4);
+    let mut copy = InMemoryEvseRepository::new();
+    copy.apply(vec![Change::Upsert(Box::new(samples::pull_evse_data_record("DE*ABC*E99")))]).await.unwrap();
+    let report = sync(&hubject, &mut copy).await;
+    assert_eq!((report.removed, report.retained), (1, 0));
+    assert_eq!(copy.len(), 4);
+}
+
+/// Withdrawing a record from an earlier page shifts the rest, so a live one is never delivered.
+#[tokio::test]
+async fn data_that_moves_under_a_full_pull_removes_nothing() {
+    let hubject = broker(0..6);
+    let mut copy = InMemoryEvseRepository::new();
+    let _ = sync(&hubject, &mut copy).await;
+
+    let mut pull = planner().begin_baseline();
+    pull.apply_records(&mut copy, page(&hubject, &pull)).await.unwrap();
+    withdraw(&hubject, 0);
+    let report = run(&hubject, pull, &mut copy).await;
+    assert_eq!((report.removed, report.retained), (0, 1));
+    assert!(copy.get(&"DE*ABC*E2".parse().unwrap()).is_some(), "the record that was stepped over");
+
+    let _ = sync(&hubject, &mut copy).await;
+    assert_eq!(copy.len(), 5, "the withdrawal itself arrives with the next delta");
+}
+
+#[tokio::test]
+async fn an_undecodable_record_keeps_its_previous_version() {
+    let hubject = broker(0..2);
+    let mut copy = InMemoryEvseRepository::new();
+    let _ = sync(&hubject, &mut copy).await;
+
+    let corrupted = |json: &str| {
+        let mut page = raw(hubject.pull_evse_data(planner().begin_baseline().request(), PageQuery::new()));
+        page.content[1] = RawValue::from_string(json.to_owned()).unwrap();
+        page
+    };
+    for (json, named) in [(r#"{"EvseID":"DE*ABC*E1"}"#, true), (r#"{"EvseID":7}"#, false)] {
+        copy.apply(vec![Change::Upsert(Box::new(samples::pull_evse_data_record("DE*ABC*E99")))])
+            .await
+            .unwrap();
+        let mut pull = planner().begin_baseline();
+        pull.apply(&mut copy, corrupted(json)).await.unwrap();
+        let report = pull.finish(&mut copy).await.unwrap();
+
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].evse_id.is_some(), named);
+        assert!(copy.get(&"DE*ABC*E1".parse().unwrap()).is_some(), "the previous version stays");
+        // Without its id, the bad record could be any of those that were not delivered.
+        assert_eq!((report.removed, report.retained), if named { (1, 0) } else { (0, 2) });
+    }
+}
+
+#[tokio::test]
+async fn a_failure_in_the_shape_of_a_page_is_not_an_empty_world() {
+    let hubject = broker(0..2);
+    let mut copy = InMemoryEvseRepository::new();
+    let _ = sync(&hubject, &mut copy).await;
+
+    let mut failed = page(&broker([]), &planner().begin_baseline());
+    failed.status_code = Some(Code::HubjectSystemError.into());
+    let mut pull = planner().begin_baseline();
+    let error = pull.apply_records(&mut copy, failed).await.unwrap_err();
+    assert!(matches!(error, PullError::PageFailed { page: 0, .. }), "{error}");
+
+    // Even a successful answer without a single record proves nothing gone.
+    let mut pull = planner().begin_baseline();
+    pull.apply_records(&mut copy, page(&broker([]), &pull)).await.unwrap();
+    assert_eq!(pull.finish(&mut copy).await.unwrap().retained, 2);
+    assert_eq!(copy.len(), 2);
+}
+
+#[tokio::test]
+async fn an_empty_page_in_the_middle_does_not_end_the_pull() {
+    let hubject = broker(0..4);
+    let mut pull = planner().begin_baseline();
+    let mut hollow = page(&hubject, &pull);
+    hollow.content.clear();
+    let error = pull.apply_records(&mut InMemoryEvseRepository::new(), hollow).await.unwrap_err();
+    assert!(matches!(error, PullError::EmptyPage { page: 0, total: 2 }), "{error}");
+}
+
+#[tokio::test]
+async fn an_old_baseline_is_renewed_and_a_delta_does_not_renew_it() {
+    let hubject = broker(0..2);
+    let mut copy = InMemoryEvseRepository::new();
+    let _ = sync(&hubject, &mut copy).await;
+    let baseline = copy.state().await.unwrap().unwrap().baseline;
+    let _ = sync(&hubject, &mut copy).await;
+    assert_eq!(copy.state().await.unwrap().unwrap().baseline, baseline);
+
+    let later = DateTime::from_offset(baseline.as_offset().unwrap() + Duration::from_secs(3600));
+    let hourly = Planner { baseline_interval: Duration::from_secs(1800), ..planner() };
+    let pull = hourly.begin_at(&copy, later).await.unwrap();
+    assert_eq!(*pull.kind(), PullKind::Full(FullPullReason::BaselineDue));
+}
+
+#[tokio::test]
+async fn one_call_synchronises_over_http() {
+    let server = MockHubjectServer::start(broker(0..3)).await.unwrap();
+    let client = EmpClient::builder()
+        .environment(server.environment())
+        .provider_id("DE-DCB".parse().unwrap())
+        .build()
+        .unwrap();
+    let mut copy = InMemoryEvseRepository::new();
+    let first = client.sync_evse_data(&planner(), &mut copy).await.unwrap();
+    assert_eq!(first.applied.inserted, 3);
+
+    withdraw(server.hubject(), 1);
+    let second = client.sync_evse_data(&planner(), &mut copy).await.unwrap();
+    assert!(matches!(second.kind, PullKind::Delta { .. }));
+    assert_eq!(ids(&copy), ["DE*ABC*E0", "DE*ABC*E2"]);
+
+    server.stop().await;
+    let before = copy.clone();
+    let error = client.sync_evse_data(&planner(), &mut copy).await.unwrap_err();
+    assert!(matches!(error, SyncError::Fetch { page: 0, .. }), "{error}");
+    assert_eq!(copy, before);
 }
 
 #[test]
-fn a_first_crawl_pulls_everything_and_a_second_pulls_nothing() {
-    let hubject = broker_with(25);
-    let planner = planner();
-    let mut repository = InMemoryEvseRepository::new();
-
-    // The first plan must be a full pull: there is nothing to build a delta on.
-    let (plan, _) = planner.plan(&repository).unwrap();
-    assert!(matches!(plan, Plan::Full { reason: FullPullReason::NoWatermark, .. }));
-
-    assert_eq!(crawl(&hubject, &mut repository, &planner, 10), 25);
-    assert_eq!(repository.len().unwrap(), 25);
-
-    // The second is a delta, and the mock has nothing new — the copy is unchanged.
-    let (plan, _) = planner.plan(&repository).unwrap();
-    assert!(!plan.replaces_everything());
-    assert!(plan.request().is_delta());
-    assert_eq!(repository.len().unwrap(), 25);
-}
-
-#[test]
-fn a_crawl_over_many_pages_sees_every_record_exactly_once() {
-    let hubject = broker_with(97);
-    let planner = planner();
-    let mut repository = InMemoryEvseRepository::new();
-
-    // A page size that does not divide the fleet, so the last page is partial.
-    assert_eq!(crawl(&hubject, &mut repository, &planner, 10), 97);
-    assert_eq!(repository.len().unwrap(), 97);
-
-    let keys = repository.keys();
-    let mut unique = keys.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    assert_eq!(keys.len(), unique.len(), "a record was seen twice");
-}
-
-#[test]
-fn a_delta_that_deletes_removes_the_record_rather_than_corrupting_it() {
-    let mut repository = InMemoryEvseRepository::new();
-    sync::apply(&mut repository, samples::fleet("DE*ABC", 3)).unwrap();
-    assert_eq!(repository.len().unwrap(), 3);
-
-    // A deletion tombstone carries the EvseID and little else. Applying it as an upsert would
-    // leave a half-empty record behind that looks like a real charging point.
-    let mut tombstone = samples::pull_evse_data_record("DE*ABC*E1");
-    tombstone.delta_type = Some(DeltaType::Delete);
-    tombstone.charging_station_names.clear();
-
-    let outcome = sync::apply(&mut repository, [tombstone]).unwrap();
-    assert_eq!(outcome.deleted, 1);
-    assert_eq!(repository.len().unwrap(), 2);
-    assert!(repository.get(&"DE*ABC*E1".parse().unwrap()).unwrap().is_none());
-}
-
-#[test]
-fn the_stored_record_carries_no_delta_type() {
-    // Regression: `deltaType` describes the pull, not the charging point. Storing it would make a
-    // copy built from deltas differ forever from one built by a full pull.
-    let mut repository = InMemoryEvseRepository::new();
-    let mut record = samples::pull_evse_data_record("DE*ABC*E1");
-    record.delta_type = Some(DeltaType::Insert);
-    record.last_update = Some(samples::fixed_time());
-
-    sync::apply(&mut repository, [record]).unwrap();
-    let stored = repository.get(&"DE*ABC*E1".parse().unwrap()).unwrap().unwrap();
-
-    assert_eq!(stored.delta_type, None, "deltaType must not be stored");
-    assert_eq!(stored.last_update, Some(samples::fixed_time()), "lastUpdate is a fact about the record");
-}
-
-#[test]
-fn the_watermark_only_moves_when_the_whole_crawl_succeeded() {
-    let hubject = broker_with(5);
-    let planner = planner();
-    let mut repository = InMemoryEvseRepository::new();
-
-    let (plan, watermark) = planner.plan(&repository).unwrap();
-    let page = hubject.pull_evse_data(plan.request(), PageQuery::with_size(2));
-    sync::apply(&mut repository, page.content).unwrap();
-
-    // The crawl is not finished; the watermark must not have moved, or the pages we have not
-    // applied yet are lost permanently.
-    assert_eq!(repository.last_call().unwrap(), None);
-
-    planner.commit(&mut repository, watermark.clone()).unwrap();
-    assert_eq!(repository.last_call().unwrap(), Some(watermark));
-}
-
-#[test]
-fn drift_is_visible_in_the_outcome() {
-    let mut repository = InMemoryEvseRepository::new();
-
-    // A deletion for a record we never had: the copy had drifted, or the delta was replayed.
-    let mut tombstone = samples::pull_evse_data_record("DE*ABC*E1");
-    tombstone.delta_type = Some(DeltaType::Delete);
-    let outcome = sync::apply(&mut repository, [tombstone]).unwrap();
-    assert_eq!(outcome.deleted_unknown, 1);
-    assert!(outcome.suggests_drift());
-
-    // An update for a record we never had: kept, because a charging point we cannot route to is
-    // worse than a surprising one — but counted separately.
-    let mut update = samples::pull_evse_data_record("DE*ABC*E2");
-    update.delta_type = Some(DeltaType::Update);
-    let outcome = sync::apply(&mut repository, [update]).unwrap();
-    assert_eq!(outcome.updated_unknown, 1);
-    assert_eq!(repository.len().unwrap(), 1, "the record was kept");
-}
-
-#[test]
-fn the_outcome_counts_the_ordinary_work_too() {
-    // `ApplyOutcome` is what a caller logs — "412 inserted, 88 updated, 3 deleted". A counter that
-    // never moves reads as a quiet night rather than as a broken counter, so each one is asserted
-    // at a value it could not reach by accident.
-    let mut repository = InMemoryEvseRepository::new();
-
-    let first = sync::apply(
-        &mut repository,
-        [samples::pull_evse_data_record("DE*ABC*E1"), samples::pull_evse_data_record("DE*ABC*E2")],
-    )
-    .unwrap();
-    assert_eq!(first.inserted, 2, "both records were new");
-    assert_eq!(first.updated, 0);
-    assert_eq!(first.total(), 2);
-    assert!(!first.suggests_drift());
-
-    // The same two again, plus a third: two replacements and one new record.
-    let mut third = samples::pull_evse_data_record("DE*ABC*E3");
-    third.delta_type = Some(DeltaType::Insert);
-    let second = sync::apply(
-        &mut repository,
-        [samples::pull_evse_data_record("DE*ABC*E1"), samples::pull_evse_data_record("DE*ABC*E2"), third],
-    )
-    .unwrap();
-    assert_eq!(second.updated, 2, "the two we had were replaced");
-    assert_eq!(second.inserted, 1);
-    assert_eq!(second.total(), 3);
-    assert!(!second.suggests_drift(), "a re-send of a record we hold is not drift");
-    assert_eq!(repository.len().unwrap(), 3);
-
-    // An `update` for a record we hold is the ordinary delta case, and lands in `updated` rather
-    // than in the drift counter beside it.
-    let mut known = samples::pull_evse_data_record("DE*ABC*E1");
-    known.delta_type = Some(DeltaType::Update);
-    let ordinary = sync::apply(&mut repository, [known]).unwrap();
-    assert_eq!(ordinary.updated, 1);
-    assert_eq!(ordinary.updated_unknown, 0, "we had this one, so it is not drift");
-    assert!(!ordinary.suggests_drift());
-
-    // And a deletion we can act on.
-    let mut gone = samples::pull_evse_data_record("DE*ABC*E2");
-    gone.delta_type = Some(DeltaType::Delete);
-    let third_outcome = sync::apply(&mut repository, [gone]).unwrap();
-    assert_eq!(third_outcome.deleted, 1);
-    assert_eq!(third_outcome.deleted_unknown, 0);
-    assert_eq!(repository.len().unwrap(), 2);
-}
-
-#[test]
-fn a_stale_watermark_forces_a_rebaseline_and_the_rebaseline_clears_first() {
-    let hubject = broker_with(3);
-    let planner = Planner::new(
-        PlannerConfig::new(provider(), GeoCoordinatesFormat::Google)
-            .with_max_delta_age(Duration::from_secs(60)),
+fn a_delta_with_any_filter_is_refused_before_it_is_sent() {
+    let since: DateTime = "2026-12-30T00:00:00Z".parse().unwrap();
+    let mut request = oicp_kit::emp::PullEvseDataRequest::delta(
+        "DE-DCB".parse().unwrap(),
+        GeoCoordinatesFormat::Google,
+        since,
     );
-    let mut repository = InMemoryEvseRepository::new();
-    crawl(&hubject, &mut repository, &planner, 10);
-    assert_eq!(repository.len().unwrap(), 3);
-
-    // Rewind the watermark past the maximum delta age.
-    let stale: DateTime = "2020-01-01T00:00:00.000Z".parse().unwrap();
-    repository.set_last_call(stale).unwrap();
-
-    let (plan, _) = planner.plan(&repository).unwrap();
-    assert!(matches!(plan, Plan::Full { reason: FullPullReason::WatermarkTooOld, .. }));
-    assert!(plan.replaces_everything(), "a full pull is the whole world; the copy must be cleared first");
-}
-
-#[test]
-fn a_delta_plan_never_carries_the_filters_the_spec_forbids() {
-    let hubject = broker_with(2);
-    let planner = planner();
-    let mut repository = InMemoryEvseRepository::new();
-    crawl(&hubject, &mut repository, &planner, 10);
-
-    let (plan, _) = planner.plan(&repository).unwrap();
-    let request = plan.request();
-    assert!(request.is_delta());
-    assert!(
-        request.conflicting_filters().is_empty(),
-        "a delta scoped to a region omits charge points that moved out of it"
-    );
-    request.validate().expect("the planner never builds an invalid request");
-}
-
-#[test]
-fn a_full_pull_after_a_withdrawal_removes_what_is_gone() {
-    // The reason a full pull must clear first: a charging point withdrawn while the EMP was away
-    // appears in no delta and in no full pull, so only the clear removes it.
-    let hubject = broker_with(3);
-    let planner = planner();
-    let mut repository = InMemoryEvseRepository::new();
-    crawl(&hubject, &mut repository, &planner, 10);
-    assert_eq!(repository.len().unwrap(), 3);
-
-    // Something that is no longer in the broker's data.
-    sync::apply(&mut repository, [samples::pull_evse_data_record("DE*ABC*E99")]).unwrap();
-    assert_eq!(repository.len().unwrap(), 4);
-
-    let rebaseline = Planner::new(PlannerConfig::new(provider(), GeoCoordinatesFormat::Google).rebaseline());
-    crawl(&hubject, &mut repository, &rebaseline, 10);
-    assert_eq!(repository.len().unwrap(), 3, "the stale record is gone");
+    request.validate().unwrap();
+    request.is_hubject_compatible = Some(true);
+    assert_eq!(request.conflicting_filters(), ["IsHubjectCompatible"]);
+    assert!(request.validate().is_err());
 }

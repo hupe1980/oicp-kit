@@ -1,7 +1,7 @@
 +++
 title = "Security"
 weight = 30
-description = "Mutual TLS, what the crate does with key material, and the hashing OICP still permits."
+description = "OICP security in practice: mutual TLS with Hubject's CA, verifying callbacks, PIN handling, limits on untrusted input and how to report a vulnerability."
 +++
 
 ## Mutual TLS is the whole of authentication
@@ -16,6 +16,8 @@ Consequences worth stating:
   authorizations, CDRs. There is no second factor and no token to rotate independently.
 * **Identifiers must not be normalised.** See [Identifiers](@/docs/concepts/identifiers.md).
 * **`ClientIdentity`'s `Debug` never prints key material**, and the PEM is not logged.
+* **Hubject's servers use Hubject's own CA.** Pass it as `trusted_ca_pem`, and nothing else is
+  trusted. There is no switch to accept any certificate.
 
 `ClientIdentity::check_against` compares your identifier with the certificate's names locally, so
 the `017 Unauthorized Access` that would otherwise appear on every request is caught at startup. It
@@ -70,10 +72,16 @@ specification requires it, and mutual TLS is what protects it in transit.
 * **Replay.** OICP has no request signing or nonce. Mutual TLS is the only protection.
 * **A malicious counterparty's data.** `Extensions` preserves whatever a peer sent, including
   values you will later render or store. Treat it as untrusted input.
-* **Denial of service by page size.** A crawl streams, so memory is bounded per page — but a peer
-  choosing an enormous page can still make one response large. Set a timeout; the client's default
-  is 30 seconds.
+* **Personal data in your own logs.** Refusal messages can quote the request, and OICP requests carry
+  contract ids and RFID UIDs. The server routers log only where a body is wrong, never what it
+  says; decide the same for the errors you log.
 
-## Reporting
+An answer larger than `max_response_bytes` is refused while it arrives, and redirects are not
+followed.
 
-Security issues: open a private advisory on the repository rather than a public issue.
+## Reporting a vulnerability
+
+Please report privately through
+[GitHub security advisories](https://github.com/hupe1980/oicp-kit/security/advisories/new). The
+[security policy](https://github.com/hupe1980/oicp-kit/blob/main/SECURITY.md) has the scope and the
+supported versions.

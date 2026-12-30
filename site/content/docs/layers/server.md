@@ -1,7 +1,7 @@
 +++
-title = "Server"
+title = "OICP server for Hubject's callbacks"
 weight = 30
-description = "The half Hubject calls — the half most implementations skip."
+description = "Implement the OICP endpoints Hubject calls, such as AuthorizeRemoteStart, with one Rust trait per role and a ready axum router."
 +++
 
 OICP looks like a client protocol until you read the CPO document carefully. Four operations are
@@ -61,8 +61,9 @@ and it strands a driver who was told their bay was held.
 
 ## Everything answers `HTTP 200`
 
-Including refusals. That is what OICP does — a `4xx` here is a protocol error that Hubject reports
-as a *failed delivery* rather than as a refusal, and it will retry.
+Including refusals, and including a body that cannot be decoded: that is answered with
+`022 Data error` and the field that is wrong, in the shape the operation calls for. A `4xx` would
+read as a failed delivery rather than as a refusal.
 
 ## Non-conformant requests
 
@@ -79,3 +80,8 @@ The default refuses with `022 Data error`. See
 
 The router's routes come from `transport::Operation`, and CI diffs that table against Hubject's
 OpenAPI. `oicp endpoints --id 'DE*ABC'` prints exactly what to register in the portal.
+
+## TLS
+
+The router speaks plain HTTP. Put it behind a TLS terminator that verifies Hubject's certificate;
+see [Security](@/docs/reference/security.md).

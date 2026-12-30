@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 
 use crate::cpo::{
@@ -12,7 +11,9 @@ use crate::cpo::{
     AuthorizeRemoteStartRequest, AuthorizeRemoteStopRequest,
 };
 use crate::transport::Operation;
-use crate::types::{Acknowledgement, Code, Validate};
+use crate::types::{Acknowledgement, Code};
+
+use super::{accept, answer};
 
 /// What a CPO must be able to do when Hubject calls it.
 ///
@@ -71,17 +72,6 @@ pub trait CpoService: Send + Sync + 'static {
     }
 }
 
-/// An acknowledgement, as OICP sends it: `HTTP 200`, whatever it says.
-struct AckResponse(Acknowledgement);
-
-impl IntoResponse for AckResponse {
-    fn into_response(self) -> Response {
-        // OICP answers a refusal with 200 and `Result: false`. A 4xx here would be a protocol
-        // error that Hubject reports as a failed delivery rather than a refusal.
-        (axum::http::StatusCode::OK, Json(self.0)).into_response()
-    }
-}
-
 /// Builds the router Hubject calls.
 ///
 /// The paths come from [`Operation`], so they cannot drift from the endpoint table — and the table
@@ -93,76 +83,47 @@ pub fn cpo_router<S: CpoService>(service: Arc<S>) -> axum::Router {
     axum::Router::new()
         .route(
             Operation::AuthorizeRemoteStart.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
-                    Err(response) => response,
-                    Ok(request) => AckResponse(s.authorize_remote_start(request).await).into_response(),
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
+                    Err(refusal) => answer(&refusal),
+                    Ok(request) => answer(&s.authorize_remote_start(request).await),
                 }
             }),
         )
         .route(
             Operation::AuthorizeRemoteStop.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
-                    Err(response) => response,
-                    Ok(request) => AckResponse(s.authorize_remote_stop(request).await).into_response(),
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
+                    Err(refusal) => answer(&refusal),
+                    Ok(request) => answer(&s.authorize_remote_stop(request).await),
                 }
             }),
         )
         .route(
             Operation::AuthorizeRemoteReservationStart.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
-                    Err(response) => response,
-                    Ok(request) => AckResponse(s.reservation_start(request).await).into_response(),
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
+                    Err(refusal) => answer(&refusal),
+                    Ok(request) => answer(&s.reservation_start(request).await),
                 }
             }),
         )
         .route(
             Operation::AuthorizeRemoteReservationStop.path_template(),
-            post(|State(s): State<Arc<S>>, Json(body): Json<serde_json::Value>| async move {
-                match accept(s.as_ref(), body) {
-                    Err(response) => response,
-                    Ok(request) => AckResponse(s.reservation_stop(request).await).into_response(),
+            post(|State(s): State<Arc<S>>, body: Bytes| async move {
+                match accept(&body, |v| s.on_invalid_request(v)) {
+                    Err(refusal) => answer(&refusal),
+                    Ok(request) => answer(&s.reservation_stop(request).await),
                 }
             }),
         )
         .with_state(service)
 }
 
-/// Decodes and validates one request, or produces the refusal to send instead.
-///
-/// # Errors
-///
-/// Returns the response to send when the body does not decode, or when it decodes but the service
-/// chooses to refuse it.
-fn accept<S: CpoService, T: serde::de::DeserializeOwned + Validate>(
-    service: &S,
-    body: serde_json::Value,
-) -> Result<T, Response> {
-    let request: T = deserialize(body).map_err(|message| {
-        tracing::warn!(target: "oicp_kit::server", %message, "a request could not be decoded");
-        AckResponse(Acknowledgement::failure_with(Code::DataError, message)).into_response()
-    })?;
-
-    // Parse permissively, validate explicitly: the request decoded, and the service decides what
-    // to do about any violations.
-    if let Err(violations) = request.validate() {
-        tracing::warn!(target: "oicp_kit::server", %violations, "a request is not conformant");
-        if let Some(refusal) = service.on_invalid_request(&violations) {
-            return Err(AckResponse(refusal).into_response());
-        }
-    }
-    Ok(request)
-}
-
-fn deserialize<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, String> {
-    serde_path_to_error::deserialize(body).map_err(|e| format!("{} at {}", e.inner(), e.path()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::tests::post_to;
     use crate::types::{Extensions, Identification, RemoteIdentification};
 
     struct Recording {
@@ -200,44 +161,50 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_conformant_request_reaches_the_service() {
-        let service = Recording { started: std::sync::Mutex::new(vec![]) };
-        let body = serde_json::to_value(remote_start()).unwrap();
-        let request = accept::<_, AuthorizeRemoteStartRequest>(&service, body).expect("a conformant request");
-        let ack = service.authorize_remote_start(request).await;
-
-        assert!(ack.is_success());
-        assert_eq!(service.started.lock().unwrap().as_slice(), ["DE*ABC*E1"]);
+    fn service() -> Arc<Recording> {
+        Arc::new(Recording { started: std::sync::Mutex::new(vec![]) })
     }
 
-    #[tokio::test]
-    async fn a_malformed_request_is_refused_without_reaching_the_service() {
-        let service = Recording { started: std::sync::Mutex::new(vec![]) };
-        let body = serde_json::json!({"not": "a remote start"});
-        let response = accept::<_, AuthorizeRemoteStartRequest>(&service, body)
-            .expect_err("a malformed body is refused");
-
-        // Still 200: OICP reports a refusal in the body, not the status line.
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert!(service.started.lock().unwrap().is_empty());
+    /// Posts `body` to the remote start of `service` and reads the answer.
+    async fn start<S: CpoService>(service: &Arc<S>, body: &AuthorizeRemoteStartRequest) -> Acknowledgement {
+        let body = serde_json::to_vec(body).unwrap();
+        post_to(cpo_router(service.clone()), Operation::AuthorizeRemoteStart, body).await
     }
 
-    #[tokio::test]
-    async fn a_non_conformant_request_is_refused_by_default() {
-        let service = Recording { started: std::sync::Mutex::new(vec![]) };
-        // An RFID identification is illegal in a remote start.
+    fn with_rfid() -> AuthorizeRemoteStartRequest {
         let mut request = remote_start();
         request.identification =
             Identification::RfidMifareFamily(crate::types::RfidMifareFamilyIdentification {
                 uid: "7568290FFF765F".parse().unwrap(),
             });
-        let body = serde_json::to_value(&request).unwrap();
+        request
+    }
 
-        let response = accept::<_, AuthorizeRemoteStartRequest>(&service, body)
-            .expect_err("an RFID identification is illegal in a remote start");
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert!(service.started.lock().unwrap().is_empty(), "the default refuses it");
+    #[tokio::test]
+    async fn a_conformant_request_reaches_the_service() {
+        let service = service();
+        assert!(start(&service, &remote_start()).await.is_success());
+        assert_eq!(service.started.lock().unwrap().as_slice(), ["DE*ABC*E1"]);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_decoded_is_answered_in_oicp_on_every_path() {
+        let service = service();
+        for operation in Operation::ALL.iter().filter(|op| op.is_served_by(crate::transport::Role::Cpo)) {
+            for body in [&b"{"[..], b"", br#"{"not":"a request"}"#, b"\xff"] {
+                let answer: Acknowledgement =
+                    post_to(cpo_router(service.clone()), *operation, body.to_vec()).await;
+                assert_eq!(*answer.code(), Code::DataError, "{operation:?}");
+            }
+        }
+        assert!(service.started.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_non_conformant_request_is_refused_by_default() {
+        let service = service();
+        assert_eq!(*start(&service, &with_rfid()).await.code(), Code::DataError);
+        assert!(service.started.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -260,16 +227,7 @@ mod tests {
                 None // start the session anyway
             }
         }
-
-        let mut request = remote_start();
-        request.identification =
-            Identification::RfidMifareFamily(crate::types::RfidMifareFamilyIdentification {
-                uid: "7568290FFF765F".parse().unwrap(),
-            });
-        let body = serde_json::to_value(&request).unwrap();
-        let request = accept::<_, AuthorizeRemoteStartRequest>(&Tolerant, body)
-            .expect("a tolerant service accepts it anyway");
-        assert!(Tolerant.authorize_remote_start(request).await.is_success());
+        assert!(start(&Arc::new(Tolerant), &with_rfid()).await.is_success());
     }
 
     #[test]
