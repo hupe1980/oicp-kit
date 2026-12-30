@@ -4,8 +4,8 @@ name: release
 # yanked but never replaced, and never reused. So the trigger is a tag — an explicit human act —
 # and everything that can be checked is checked *before* anything is uploaded.
 #
-# Needs one secret, `CARGO_REGISTRY_TOKEN`, on the `crates-io` environment. Put required reviewers
-# on that environment to make the upload a two-person job.
+# crates.io trusts this workflow file in the `crates-io` environment, so there is no token to store.
+# Put required reviewers on that environment to make the upload a two-person job.
 #
 #   cargo run -p xtask -- all --upstream   # locally first
 #   git tag v0.3.0 && git push origin v0.3.0
@@ -111,14 +111,19 @@ jobs:
     environment: crates-io
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: exchange the GitHub identity for a short-lived crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: cargo publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked
 
       # The notes are the CHANGELOG section for this version, so the two cannot drift.

@@ -1271,7 +1271,6 @@ dependencies = [
  "criterion",
  "futures-core",
  "futures-util",
- "http",
  "insta",
  "proptest",
  "rcgen",

@@ -17,7 +17,7 @@ runtime and no HTTP client.
 |---|---|---|
 | `cpo` | — | the CPO half of the wire model |
 | `emp` | — | the EMP half |
-| `transport` | `http` | the endpoint table, paging, error mapping |
+| `transport` | — | the endpoint table, paging, error mapping |
 | `client` | `reqwest`, `tokio`, `rustls`, `tracing` | talking to Hubject |
 | `server` | `axum`, `tokio`, `tracing` | the half Hubject calls |
 | `sync` | — | the delta engine and the push planner |
